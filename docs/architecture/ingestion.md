@@ -1,6 +1,6 @@
 # Ingestion Architecture
 
-This document explains epimetheus' ingestion architecture: how session content, explicit tool retains, and metadata move from Pi session state into Hindsight. For config/readiness behavior, see [Config Architecture](config.md).
+This document explains epimetheus' ingestion architecture: how session content, explicit tool retains, and metadata move from Pi session state into Hindsight. For config/readiness behavior, see [Config Architecture](config.md). This document describes the existing Retain path; [live extraction](live-extraction.md#ingestion-compatibility) documents its method-specific exceptions and compatibility requirements.
 
 ## Goals
 
@@ -150,11 +150,9 @@ queue/<session-id>/pending/.inflight/*
 queue/<session-id>/tool/.inflight/*
 ```
 
-A claim is considered abandoned when one of these is true:
+For a valid same-host PID, recovery checks process liveness: a confirmed-dead process is recoverable immediately; a live process (including an `EPERM` liveness result) is never displaced merely because the claim is old.
 
-- the claim metadata identifies a same-host PID that is no longer alive;
-- the claim is older than a conservative timeout;
-- the claim metadata is missing or invalid and the claim is old enough.
+When ownership cannot be verified locally—cross-host, missing/invalid PID, or missing/invalid metadata—recovery uses a conservative age timeout (currently 30 minutes).
 
 Recovery restores abandoned files back to the live queue directory:
 
@@ -178,6 +176,8 @@ Pi session JSONL files contain `hindsight-meta` custom entries. These entries ar
 - retention enabled/disabled state
 - session-scoped user tags
 - extra context for extraction caveats
+
+Planned extraction selection uses `defaultExtractionMethod` (ordinary Retain by default) only when the session has no recorded choice; the first eligible extraction attempt records `extractionMethod` before work begins (and keeps it on failure) in append-only `hindsight-meta`, so selection travels with the session. Changing the default does not switch enrolled sessions or queue a historical sweep. Run manifests record the producing method but do not override this user choice; there is no separate authoritative method file.
 
 Normal session flushes always parse the Pi session file before upserting conversation content. The actual Hindsight upsert is built from that parse, so the next real flush reflects the latest `/name` entry, latest `hindsight-meta` entry, and current config.
 
