@@ -24,6 +24,10 @@ Normal conversation content is stored in Pi session JSONL files. epimetheus does
 
 On every session flush, epimetheus reparses the Pi session JSONL file for conversation messages and structural identity, then upserts with a stable session document ID. The on-disk `.messages.jsonl` file is not a normal flush cache; it is a review/export artifact written by `/hindsight parse-session` and normal flushes.
 
+### Source ownership boundary
+
+A native `custom` entry with `customType: "hindsight-ignore-prior"` and `data: { version: 1 }` marks copied history. Everything before the last such marker in physical file order is out of scope for ingestion and extraction, across all branches. A malformed or unsupported payload blocks ingestion instead of widening the range. Users add the marker through third-party extensions that perform session rotation with some messages copied over (see the README).
+
 ### Explicit tool retains
 
 The `hindsight_retain` tool stores explicit user/model observations. These are not recoverable from the session file alone, so each tool retain is written as a self-contained queue entry.
