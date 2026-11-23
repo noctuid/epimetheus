@@ -10,7 +10,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { HindsightConfig, RetainContent, ToolFilter } from "./config";
 import { debugWarn } from "./debug-log";
-import { prepareEntry, shouldRetainMessage } from "./prepare";
+import { shouldRetainMessage } from "./prepare";
+import { sourceEntriesAfterBoundary } from "./source-boundary";
+import {
+  buildResultCallMatches,
+  type EpimetheusToolCall,
+  formatEntries,
+  logToolCallDiagnostics,
+} from "./tool-call-enrichment";
+
 import { extractParentSessionId, getBasedir, getProjectName } from "./utils";
 
 export interface SessionHeader {
@@ -106,17 +114,6 @@ function isConversationMessage(
 }
 
 /**
- * Format an entry for the document, filtering content and stripping fields.
- */
-function formatEntry(
-  entry: SessionEntry,
-  config: Pick<HindsightConfig, "retainContent" | "strip" | "toolFilter">
-): object {
-  // Use prepareEntry for consistent handling with runtime message preparation
-  return prepareEntry(entry as unknown as Record<string, unknown>, config);
-}
-
-/**
  * Load parent session's assistant message IDs into a Set.
  */
 function loadParentAssistantIds(parentPath: string): Set<string> {
@@ -177,6 +174,11 @@ export function buildMessageArrayFromParsedSession(
   entries: SessionEntry[],
   config: HindsightConfig
 ): { messages: object[]; sessionId: string; warning?: string } {
+  const sourceEntries = sourceEntriesAfterBoundary(entries);
+  // Index raw calls before any filtering so each result's latest preceding
+  // call is known regardless of fork trimming or filtered-out callers.
+  const resultCalls = buildResultCallMatches(entries);
+
   // Check parentSession BEFORE filtering
   if (header.parentSession) {
     // Try to load parent assistant IDs; if this fails, we cannot determine
@@ -194,11 +196,10 @@ export function buildMessageArrayFromParsedSession(
         warning: `Cannot determine fork point for ${header.parentSession}: ${reason}`,
       };
     }
-    return buildForkedMessages(entries, header, parentAssistantIds, config);
+    return buildForkedMessages(sourceEntries, header, parentAssistantIds, config, resultCalls);
   }
 
-  // Not a fork - include all conversation messages
-  const messages = buildMessageArray(entries, config);
+  const messages = buildMessageArray(sourceEntries, config, resultCalls);
   return {
     messages,
     sessionId: header.id,
@@ -210,12 +211,15 @@ export function buildMessageArrayFromParsedSession(
  */
 function buildMessageArray(
   entries: SessionEntry[],
-  config: Pick<HindsightConfig, "retainContent" | "strip" | "toolFilter">
+  config: Pick<HindsightConfig, "retainContent" | "strip" | "toolFilter">,
+  resultCalls: Map<SessionEntry, EpimetheusToolCall>
 ): object[] {
   const conversationEntries = entries.filter((e) =>
     isConversationMessage(e, config.retainContent, config.toolFilter)
   );
-  return conversationEntries.map((e) => formatEntry(e, config));
+  const { messages, diagnostics } = formatEntries(conversationEntries, config, resultCalls);
+  logToolCallDiagnostics(diagnostics);
+  return messages;
 }
 
 /**
@@ -225,7 +229,8 @@ function buildForkedMessages(
   entries: SessionEntry[],
   header: SessionHeader,
   parentAssistantIds: Set<string>,
-  config: Pick<HindsightConfig, "retainContent" | "strip" | "toolFilter">
+  config: Pick<HindsightConfig, "retainContent" | "strip" | "toolFilter">,
+  resultCalls: Map<SessionEntry, EpimetheusToolCall>
 ): { messages: object[]; sessionId: string; warning?: string } {
   const conversationEntries = entries.filter((e) =>
     isConversationMessage(e, config.retainContent, config.toolFilter)
@@ -240,7 +245,12 @@ function buildForkedMessages(
 
   // Walk backward in conversationEntries to find the previous user message
   const startIndex = findForkStartIndex(conversationEntries, forkPoint);
-  const messages = conversationEntries.slice(startIndex).map((e) => formatEntry(e, config));
+  const { messages, diagnostics } = formatEntries(
+    conversationEntries.slice(startIndex),
+    config,
+    resultCalls
+  );
+  logToolCallDiagnostics(diagnostics);
 
   return {
     messages,

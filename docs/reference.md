@@ -9,6 +9,11 @@ Detailed configuration, tools, commands, and operational details for epimetheus.
     - [Debug Mode](#debug-mode)
   - [Auto-Flush Events](#auto-flush-events)
     - [Overlap: `quit` in both lists](#overlap-quit-in-both-lists)
+    - [Flush Cost and Reconsolidation](#flush-cost-and-reconsolidation)
+  - [Experimental Live Extraction Settings](#experimental-live-extraction-settings)
+    - [Invalidation](#invalidation)
+  - [Historical Extraction Settings](#historical-extraction-settings)
+    - [Questions](#questions)
   - [Auto-Recall Settings](#auto-recall-settings)
     - [autoRecallPersist Tradeoffs](#autorecallpersist-tradeoffs)
   - [Status Bar Indicator](#status-bar-indicator)
@@ -20,20 +25,27 @@ Detailed configuration, tools, commands, and operational details for epimetheus.
     - [strip](#strip)
     - [toolFilter](#toolfilter)
     - [entities](#entities)
-  - [observationScopes](#observationscopes)
-    - [What Observation Scopes Are](#what-observation-scopes-are)
-    - [Placeholder Expansion](#placeholder-expansion)
-    - [Choosing array scopes](#choosing-array-scopes)
+    - [observationScopes](#observationscopes)
+      - [What Observation Scopes Are](#what-observation-scopes-are)
+      - [Placeholder Expansion](#placeholder-expansion)
+      - [Tag globs](#tag-globs)
+      - [Choosing array scopes](#choosing-array-scopes)
     - [Project scope for relocatable projects](#project-scope-for-relocatable-projects)
   - [Project-local Settings](#project-local-settings)
-  - [autoRecallTags](#autorecalltags)
-  - [Project-specific Recall and Storage](#project-specific-recall-and-storage)
+    - [autoRecallTags](#autorecalltags)
+    - [Project-specific Recall and Storage](#project-specific-recall-and-storage)
   - [Environment Variables](#environment-variables)
 - [Additional Details](#additional-details)
+  - [Session Rotation Marker](#session-rotation-marker)
   - [Memory Fencing](#memory-fencing)
   - [Failure Modes](#failure-modes)
 - [Tools](#tools)
 - [Slash Commands](#slash-commands)
+  - [Local commands (diagnostic, display, recovery)](#local-commands-diagnostic-display-recovery)
+  - [Operational commands (blocked in degraded mode)](#operational-commands-blocked-in-degraded-mode)
+  - [Live extraction commands (`main-agent-live` sessions)](#live-extraction-commands-main-agent-live-sessions)
+  - [Historical extraction commands (`retain` sessions)](#historical-extraction-commands-retain-sessions)
+  - [Debug-only commands](#debug-only-commands)
 - [Known Extension Interactions](#known-extension-interactions)
   - [Canonical Hindsight tool names](#canonical-hindsight-tool-names)
   - [subagents](#subagents)
@@ -81,7 +93,7 @@ If you have only used epimetheus 0.7.0+ and don't care about UI display, you can
   2. Uninstall epimetheus and manually remove all legacy `hindsight-recall` `custom_message` entries from session files you want to reuse — without the extension, `custom_message` entries would otherwise be sent to the LLM as regular user messages.
 - For **sessions whose persisted recalls were all created by epimetheus 0.7.0+ on Pi 0.80.5+**, you can just uninstall epimetheus.
 
-**If you run an older Pi (< 0.80.5; not supported)** without `registerEntryRenderer()`, epimetheus automatically enters a restricted mode equivalent to the disabled-mode behavior above (legacy recall filtering + rendering only).
+The current development build requires **Pi 1.5.2+**. Released Epimetheus 0.7.0 historically entered a restricted legacy-filtering/rendering mode on Pi older than 0.80.5; that is not a supported SDK compatibility path for this build.
 
 > Pi sessions are append-only, so epimetheus does not automatically delete or rewrite old entries; legacy `custom_message` recall entries created by Epimetheus 0.6.1 or earlier are still filtered and rendered for backward compatibility.
 
@@ -115,6 +127,56 @@ Two settings control which session lifecycle events automatically flush pending 
 ### Overlap: `"quit"` in both lists
 
 `"quit"` may appear in either or both lists. If it is in **both**, the pending flush (`autoFlushPendingOn`) takes precedence and the active-session quit flush is skipped to avoid duplicate work. `validateConfig` emits a warning in that case. The recommended default (`autoFlushPendingOn: ["quit"]`, `"quit"` absent from `autoFlushSessionOn`) flushes all pending sessions on `/quit`.
+
+### Flush Cost and Reconsolidation
+
+Flush cost depends on the extraction method.
+
+For the default retain method, a flush is a delta upsert: Hindsight hashes each chunk, keeps the extracted memories of every chunk whose text is unchanged, and re-extracts only changed or new chunks — for an append-only session, just the growing tail (chunking is kept deliberately stable so this works; changing the chunk size or strategy re-extracts once). Tags, document metadata, and observation scopes are applied to the surviving memories in place with no extraction, though any memory whose tag set or scopes actually move has its observations rebuilt; a re-flush that changes nothing writes nothing. Session context, timestamps, and the mission are extraction inputs: a change to them reaches only re-extracted chunks, so applying them everywhere requires re-extracting the document (reprocess or re-ingest) — prefer configuring them correctly before bulk ingestion (see [Recommended User Best Practices](../README.md#recommended-user-best-practices)).
+
+Custom extraction methods (`main-agent-live`, historical) flush by REPLACING the session document in Hindsight. That is a full-replace delete-and-rebuild even when the content did not change: the document's memories and links are deleted and re-inserted with fresh IDs, observations derived from them are deleted, surviving shared sources are reset for re-consolidation, and every fact is re-embedded. A flush that only refreshed tags, entities, or observation scopes pays the same cost. There is no content-identical no-op import. Avoid frequent re-flushes.
+
+For custom extraction methods, extraction is independent of flushing: live extraction records memories for every settled run locally, and the document upsert should be rare and deliberate — never incremental per turn. Historical extraction flushes each session's document only after that session's memories are fully recorded. If you plan to reingest many old documents, disable consolidation until all are reingested, or disable automatic flushing (`autoFlushSessionOn`/`autoFlushPendingOn`) entirely for the duration.
+
+Transferred custom-extraction documents also bypass Memory Defense screening. No substitute screening is implemented by design: treat anything sent to the LLM as exposed and revoke credentials instead of relying on redaction. Imported documents also fire `retain.completed` webhooks and audit entries per document.
+
+For live extraction, automatic flushes still replace the document. The first automatic replacement per session warns about the reconsolidation cost; set `suppressAutoFlushCostWarning: true` to silence it. Manual flushes never warn.
+
+## Experimental Live Extraction Settings
+
+Disclaimer: This method is experimental and not recommended. See the note in the main README. This optimizes for extraction quality, not token cost.
+
+`retainContent`/`toolFilter` stripping governs what ordinary Retain sends to the bank. It has no effect on live extraction.
+
+**Publishing uses a lazy completion barrier:** a flush never submits a replacement while a previous document operation is unresolved (Hindsight versions through 0.10.3 do not order successive replacement imports). See [Experimental Live Extraction](../README.md#experimental-live-extraction) and the [live architecture](architecture/live-extraction.md). Ordinary Retain is unchanged unless a different method is selected.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `defaultExtractionMethod` | `"retain"` | Applies only to unselected sessions; first actual ingestion records a sticky selection. Other value: `"main-agent-live"` (fresh-session background extraction; existing recorded choices stay sticky). |
+| `extractionPause` | `false` | When `true`, no new `main-agent-live` extraction requests start. The in-flight request finishes at its boundary, and queued and failed work is preserved. An explicit `/hindsight extract-redo` or `/hindsight extract-step` still runs while paused. The paused state is shown on the extraction block and in `extract-status`, and `/hindsight extract-pause` survives reloads. Controlled by `/hindsight extract-pause` and `/hindsight extract-resume`. |
+| `shortenedPrefixFraction` | `0.3` | Share of the extraction model's context window kept as prior-run context in `/hindsight extract-retry --shortened`. Whole prior runs are kept newest-first while they fit; the run's own source is always kept in full. |
+| `extractionDraftOnce` | `true` | Inject the reasoning-economy guideline from `prompts/extraction/draft-once.md` ("Draft each memory at most once and then call the upsert tool without extra deliberation or multiple rounds of revision.") into the extraction prompt. Set `false` to drop it — e.g. once models stop deliberating on their own. |
+| `suppressAutoFlushCostWarning` | `false` | Silence the once-per-session warning that an automatic flush will replace the live Hindsight document and pay a full reconsolidation. Manual flushes never warn. |
+
+`main-agent-live` uses the frozen foreground model and settings; there is no separate extractor model or chunk-budget setting. Runs are extracted in source order as they settle, including all branches; real clones/forks inherit the method but extract only their new turns. Extraction sees the request-time context — including expanded media and injected context — even where the session file lacks it. The task comes from the [live Markdown prompt](../prompts/extraction/live.md); no user extensions or inherited tools run during extraction. Failed blocks pause for `/hindsight extract-retry`; live `--fresh` and historical replay are unsupported.
+
+Retain mission and entity-label definitions come from the target bank's effective configuration; an empty label vocabulary is valid. Local bank prompt markdown files are not extraction overrides. Source retention, target project configuration, and readiness remain required: the session must allow retention (`retainSessionsByDefault` and `/hindsight toggle-retain` control this), the active session's project name must resolve (see [Project-local Settings](#project-local-settings); `/hindsight detach-project-name` opts out of requiring it), and the Hindsight server must be reachable and version-compatible (an unreachable or incompatible server puts the extension in degraded mode and blocks operational commands until a healthy probe restores it). However, the extra-context acknowledgment guard applies to ordinary Retain only since it was meant to deal with ambiguity that is not relevant for live extraction. Live extraction *will* make use of extra context when present though.
+
+Each settled run shows an expandable status block in the session. `/hindsight extract-status` reads local data only (no network): tokens per request, cache hit/miss diagnostics where comparable, generation duration, and SDK cost estimates; missing accounting is unknown, not zero. See the [live architecture](architecture/live-extraction.md) for ownership, correction, and recovery details.
+
+`/hindsight extraction-method` only displays the recorded/default selection. Selecting a method explicitly does not clear pending work or queue a historical sweep; switches are refused while extraction ownership is present. Unknown methods and malformed settings fail closed rather than silently selecting Retain.
+
+### Invalidation
+
+To recover from a corrupted branch (e.g. model started hallucinating or output degraded), you can `/tree` back to before the issue and run `/hindsight extract-invalidate-after`. This treats the current position as the boundary and soft-invalidates every committed memory block on the abandoned lineage after it, with a confirm list first. Invalidated blocks stay visible (marked `INVALIDATED` in the UI and `review.md`) and are excluded from every future imported archive; nothing is deleted. Causal links that target an invalidated memory are dropped and listed explicitly in `review.md`. Coverage does not change: the affected ranges stay extracted and are not re-extracted from the poisoned context. `/hindsight extract-status` reports the invalidated block count.
+
+## Historical Extraction Settings
+
+A separate non-live method for old sessions is planned but **not implemented** and has no selector value. See the [historical extraction guide](architecture/historical-extraction.md).
+
+### Questions
+
+Historical extraction accumulates open questions (`questions.json` plus the `review.md` `Open questions` section) across a long session, and its single flush waits for their resolution. Live extraction records no open questions: the next turn is the arbitrator — an unresolved contradiction or missing detail is usually settled by your next message, and extraction runs every turn, so a recorded question would go stale with its answer already in the session. When the source cannot resolve a material detail, extraction records the less-specific grounded version of the memory instead of guessing, and details absent from the session are not evidence.
 
 ## Auto-Recall Settings
 
@@ -345,7 +407,7 @@ export EPIMETHEUS_TOOL_FILTER='{"toolCall":{"exclude":["bash"]},"toolResult":{"i
 ```
 
 ### `entities`
-Optional entities to pass to every retain call. Useful for tagging known entities in your content.
+Optional entities to pass to every retain call. These forced associations add the same names to every fact's entities, so their usefulness is questionable unless you set them differently in different circumstances, and even then the benefit is unclear.
 
 Each entity has:
 - `text`: The entity name/text (e.g., "John")
@@ -368,7 +430,7 @@ export EPIMETHEUS_ENTITIES='[{"text":"John","type":"PERSON"}]'
 
 ### `observationScopes`
 #### What Observation Scopes Are
-Controls how observations are scoped during consolidation. **Required** — the default of `null` is invalid and will produce a validation error; you must explicitly set this to a preset or custom scope groups.
+Controls how observations are scoped during consolidation. The default `null` sends no scopes and defers to the bank-level `default_observation_scopes`, which Hindsight applies to every retain that sends none — set that bank-side if you rely on it. Configuring scopes here is still recommended: with neither set, Hindsight falls back to its implicit `"combined"` default, which is not recommended.
 
 The automatic `session:`, `parent:`, and `cwd:` tags added during retention make observation scopes important for controlling how observations are consolidated across sessions.
 
@@ -395,6 +457,11 @@ In custom scope groups, the following placeholders expand at retain time:
 
 Placeholders must be used as standalone tags — e.g. `["{session}"]` not `["{session}:extra"]`. Non-exact placeholder usage will produce a config warning.
 
+#### Tag globs
+A scope tag may be a glob, e.g. `["topic:*"]`. Hindsight matches it case-insensitively against the tags each memory actually carries, so every memory consolidates under the matching tags it owns instead of one scope set applied to the whole batch. This matters when tags are assigned during extraction (only relevant for the custom extraction methods): pi-hindsight's entity labels become tags at import time, so a scope like `["topic:*"]` groups each memory by whatever `topic:` labels it was given — the scope is configured before those labels exist.
+
+If you want to have multiple dynamic consolidation buckets, you can create a topic entity label with them. For example, `[["user:<me>", "topic:*"]]` gives global per-topic observations: each memory consolidates under its own `topic:` label, across every session and document you tag `user:<me>`, and the `user:<me>` tag keeps the results filterable with the same recall settings as any global observation.
+
 #### Choosing array scopes
 The simple way to think about this is that your observation scopes list should have an entry for any tag combination you will later want to filter observations by. Most users will want global and per-project observations.
 
@@ -405,7 +472,6 @@ The simple way to think about this is that your observation scopes list should h
 - **Per-directory** (`["{cwd}"]`) — facts about a specific project/codebase, consolidated across all sessions in that directory. Not likely to be useful.
 - **Per-basedir** (`["{basedir}"]`) — facts scoped by directory name (basename). Less precise than `{cwd}` but works across different parent paths with the same directory name. Not likely to be useful over `{project}`.
 - **Per-harness** (`["harness:pi"]`) — facts that span all pi sessions (included as a default constant tag)
-
 
 Recommended example — Global scope plus per-project scope:
 ```jsonc
@@ -603,6 +669,7 @@ Configuration options can also be set via environment variables (override config
 | `EPIMETHEUS_AUTO_RECALL_ENABLED` | `autoRecallEnabled` | boolean | `true` |
 | `EPIMETHEUS_AUTO_RECALL_BUDGET` | `autoRecallBudget` | `"low"` \| `"mid"` \| `"high"` | `"mid"` |
 | `EPIMETHEUS_AUTO_RETAIN_ENABLED` | `autoRetainEnabled` | boolean | `true` |
+| `EPIMETHEUS_DEFAULT_EXTRACTION_METHOD` | `defaultExtractionMethod` | extraction method | `"retain"` |
 | `EPIMETHEUS_CONTEXT_PREFIX` | `hindsightContextPrefix` | string | `"pi: "` |
 | `EPIMETHEUS_CONTEXT_MAX_LENGTH` | `hindsightContextMaxLength` | number | `100` |
 | `EPIMETHEUS_MAX_RECALL_TOKENS` | `maxRecallTokens` | number \| null | `null` |
@@ -621,6 +688,10 @@ Configuration options can also be set via environment variables (override config
 | `EPIMETHEUS_AUTO_FLUSH_SESSION_ON` | `autoFlushSessionOn` | string[] (JSON) | `["switch", "fork", "reload"]` |
 | `EPIMETHEUS_AUTO_FLUSH_PENDING_ON` | `autoFlushPendingOn` | string[] (JSON) | `["quit"]` |
 | `EPIMETHEUS_REQUIRE_EXTRA_CONTEXT_BEFORE_FLUSH` | `requireExtraContextBeforeFlush` | boolean | `false` |
+| `EPIMETHEUS_EXTRACTION_PAUSE` | `extractionPause` | boolean | `false` |
+| `EPIMETHEUS_SHORTENED_PREFIX_FRACTION` | `shortenedPrefixFraction` | number | `0.3` |
+| `EPIMETHEUS_EXTRACTION_DRAFT_ONCE` | `extractionDraftOnce` | boolean | `true` |
+| `EPIMETHEUS_SUPPRESS_AUTO_FLUSH_COST_WARNING` | `suppressAutoFlushCostWarning` | boolean | `false` |
 | `EPIMETHEUS_RETAIN_SESSIONS_BY_DEFAULT` | `retainSessionsByDefault` | boolean | `true` |
 | `EPIMETHEUS_RETAIN_CONTENT` | `retainContent` | RetainContent (JSON) | *(see retainContent default)* |
 | `EPIMETHEUS_STRIP` | `strip` | StripConfig (JSON) | *(see strip default)* |
@@ -633,6 +704,19 @@ Configuration options can also be set via environment variables (override config
 </details>
 
 # Additional Details
+## Session Rotation Marker
+Other extensions can preserve copied conversation history for model context without ingesting it again. At the end of replacement-session setup, after copied history and before fresh turns, append a native model-invisible entry:
+
+```ts
+manager.appendCustomEntry("hindsight-ignore-prior", { version: 1 });
+```
+
+Messages before the **last marker in physical JSONL order** are excluded from this file's eligible source, across all branches. This applies to parsed-session exports, ordinary Retain, and custom extraction. Normal fork deduplication and retention filters still apply afterward. Raw history, session metadata, model context, and prompt-cache reconstruction remain intact.
+
+The producer must persist the marker before exposing the rotated session to ingestion and preserve earlier source files for independent ingestion; a completed Hindsight import is not required. Any unfinished turn assigned to the new file must follow the marker. Emit a fresh marker on each rotation. Use a native `custom` entry, not a `custom_message` or textual instruction.
+
+Malformed marker payloads or unsupported versions block ingestion with a diagnostic and preserve pending work. Files without a marker retain their existing behavior. See [Source ownership boundary](architecture/ingestion.md#source-ownership-boundary) for how the boundary is applied during ingestion.
+
 ## Memory Fencing
 Recalled memories are injected as a proper `user` or `assistant` role message (configurable via `autoRecallRole`), with the content wrapped in `<hindsight_memories>` fences. The fence and preamble provide additional instructions inside the content. This format is inspired by [Hermes](https://github.com/nousresearch/hermes-agent).
 
@@ -676,22 +760,65 @@ When `toolsEnabled: true` (default), all tools are available. Set to an array of
 # Slash Commands
 All commands are under `/hindsight <subcommand>`. With no subcommand, defaults to `status`.
 
+In degraded mode (unreachable or incompatible server), the operational commands below report the specific cause; the local diagnostic, display, and recovery commands remain available.
+
+## Local commands (diagnostic, display, recovery)
+
+No network work; these remain available even in degraded mode.
+
 | Subcommand | Description |
 |------------|-------------|
-| `flush` | Drain pending messages and retain tool entries for the current session to Hindsight |
+| `status` | Show operational status (connection, session, recall info, queue count) |
+| `config` | Show configuration (file path, env vars, masked config) |
+| `toggle-display` | Toggle recall message visibility in UI |
+| `popup` | Pop up last recalled messages in overlay |
+| `detach-project-name` | Stop requiring the cwd-local `projectName` for this session. See [Project-local Settings](#project-local-settings). |
+| `parse-session` | Parse current session to local files for review (no upsert) |
+| `extract-status` | Compact local overview: the `Extraction:` id line, queue, coverage gaps, publishing, paused state, invalidated count, token/cost totals, and the artifacts/review/usage paths. Per-run detail lives in `attempt.md`/`review.md`, never in the chat report |
+| `extraction-method [method]` | Show recorded/default method, or explicitly select `retain` or `main-agent-live` |
+
+## Operational commands (blocked in degraded mode)
+
+These queue or submit work and report the degraded cause when the server is unreachable or incompatible. `flush`, `flush-pending`, and `parse-and-upsert-session` do network work.
+
+| Subcommand | Description |
+|------------|-------------|
+| `flush [--fresh]` | Ingest pending session work and independent tool retains; `--fresh` bypasses markers and is not supported by `main-agent-live` |
 | `flush-pending` | Drain pending messages and retain tool entries for all sessions to Hindsight |
 | `toggle-retain` | Toggle whether the current session should be retained |
 | `tag <tag>` | Add a tag to the session's hindsight metadata |
 | `remove-tag <tag>` | Remove a tag from the session's hindsight metadata |
 | `set-extra-context <text>` | Set extra context for extraction caveats (appended to Hindsight context field). Call with no text to indicate no extra context is needed (satisfies the flush guard). |
-| `detach-project-name` | Stop requiring the cwd-local `projectName` for this session. See [Project-local Settings](#project-local-settings). |
-| `toggle-display` | Toggle recall message visibility in UI |
-| `popup` | Pop up last recalled messages in overlay |
-| `status` | Show operational status (connection, session, recall info, queue count) |
-| `config` | Show configuration (file path, env vars, masked config) |
-| `active-tools` | Show active and registered tool names with per-Hindsight-tool registration diagnostics (for debugging tool visibility). Only available in [debug mode](#debug-mode). |
-| `parse-session` | Parse current session to local files for review (no upsert) |
-| `parse-and-upsert-session` | Parse and upsert the full current session to Hindsight (forced full re-parse, bypasses pending-marker guard) |
+| `parse-and-upsert-session [--fresh]` | Force full source parsing/ingestion without markers, honoring the selected method |
+
+## Live extraction commands (`main-agent-live` sessions)
+
+Run or control the live extraction model against queued work. `extract-backfill`, `extract-retry`, `extract-redo`, and `extract-step` do network work; `extract-pause`/`extract-resume` and `extract-invalidate-after` are local.
+
+| Subcommand | Description |
+|------------|-------------|
+| `extract-backfill` | Recover this session's eligible uncovered history (turns from before live extraction activated) after a confirmation. Automatic extraction starts only from the beginning of the session, so a session with uncovered earlier turns waits for this command. Merged into the next settled run when nothing is extracted yet (riding that run's captured prefix), otherwise queued as its own block |
+| `extract-retry [--shortened]` | Retry all failed `main-agent-live` runs, oldest first (blocked runs await an actionable recovery). `--shortened` drops the older prefix context after a confirmation prompt (useful for poisoned/corrupted session) |
+| `extract-redo [target]` | Run exactly one `main-agent-live` block per command, after a confirmation: the newest extracted block by default, or the named block (block id, or the `#N` shown on the UI block). A block holding committed memories is rerolled and replaced — the fresh result clears its invalidation mark, the superseded attempt stays in artifacts — and an unextracted run is extracted once. Refused when earlier runs are still unextracted (extraction stays in source order); runs even while extraction is paused |
+| `extract-step [target]` | The same one-block operation as `extract-redo` (shared code, same targets); the default is the oldest unextracted run, so a paused backlog is worked through run by run while the rest stays queued. The confirmation notes that the queued run is extracted, not that memories are replaced |
+| `extract-pause` / `extract-resume` | Pause starting new `main-agent-live` extraction requests (the in-flight request finishes at its boundary; queued and failed work is preserved) and resume in source order. The pause survives reloads; an explicit `extract-redo`/`extract-step` still runs while paused, and the paused state is shown on the extraction block and in `extract-status` |
+| `extract-invalidate-after` | After `/tree`-back, soft-invalidate every committed memory block on the abandoned lineage after the current position (confirm list first; nothing is deleted) |
+
+## Historical extraction commands (`retain` sessions)
+
+Operational: blocked before readiness like the operational commands above. Run the session's extraction for local review.
+
+| Subcommand | Description |
+|------------|-------------|
+| `extract-session [--fresh]` | Extract session memories for local review without importing or consuming markers; `--fresh` re-extracts even without markers |
+
+## Debug-only commands
+
+Only available in [debug mode](#debug-mode).
+
+| Subcommand | Description |
+|------------|-------------|
+| `active-tools` | Show active and registered tool names with per-Hindsight-tool registration diagnostics (for debugging tool visibility) |
 
 > **Note:** After `/resume`, a new user message is required before `/hindsight popup` will show content, since recall only happens when there's a user message to query against.
 

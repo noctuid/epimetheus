@@ -619,3 +619,243 @@ describe("withTimeout", () => {
     sdk.recall = origRecall;
   });
 });
+
+// ============================================
+// getBankExtractionInputs
+// ============================================
+
+/**
+ * Helper: abortable getBankConfig mock that rejects when its signal fires,
+ * mirroring how the real SDK cancels an in-flight request on abort.
+ */
+function createAbortableGetBankConfig(response?: {
+  bank_id: string;
+  config: Record<string, unknown>;
+  overrides: Record<string, unknown>;
+}) {
+  return mock((_bankId: string, opts?: { signal?: AbortSignal }) => {
+    const signal = opts?.signal;
+    return new Promise((resolve, reject) => {
+      const abort = () =>
+        reject(new HindsightError("getBankConfig failed", undefined, new Error("aborted")));
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      if (response) resolve(response);
+    });
+  });
+}
+
+describe("getBankExtractionInputs", () => {
+  it("returns the resolved mission and raw entity labels", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = mock(() =>
+      Promise.resolve({
+        bank_id: "test-bank",
+        config: {
+          retain_mission: "Extract decisions and constraints",
+          entity_labels: [{ key: "topic", type: "text" }],
+        },
+        overrides: {},
+      })
+    );
+
+    const result = await client.getBankExtractionInputs();
+
+    expect(result).toEqual({
+      success: true,
+      inputs: {
+        retainMission: "Extract decisions and constraints",
+        entityLabels: [{ key: "topic", type: "text" }],
+      },
+    });
+    sdk.getBankConfig = original;
+  });
+
+  it("treats a missing mission and labels as an empty vocabulary", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = mock(() =>
+      Promise.resolve({ bank_id: "test-bank", config: {}, overrides: {} })
+    );
+
+    const result = await client.getBankExtractionInputs();
+
+    expect(result).toEqual({ success: true, inputs: { retainMission: "", entityLabels: [] } });
+    sdk.getBankConfig = original;
+  });
+
+  it("accepts the attributes object shape", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = mock(() =>
+      Promise.resolve({
+        bank_id: "test-bank",
+        config: { entity_labels: { attributes: [{ key: "sentiment", type: "value" }] } },
+        overrides: {},
+      })
+    );
+
+    const result = await client.getBankExtractionInputs();
+
+    expect(result.success).toBe(true);
+    expect(result.inputs?.entityLabels).toEqual([{ key: "sentiment", type: "value" }]);
+    sdk.getBankConfig = original;
+  });
+
+  it("fails closed on a malformed entity_labels value", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = mock(() =>
+      Promise.resolve({
+        bank_id: "test-bank",
+        config: { entity_labels: "not-a-list" },
+        overrides: {},
+      })
+    );
+
+    const result = await client.getBankExtractionInputs();
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("entity_labels");
+    sdk.getBankConfig = original;
+  });
+
+  it("fails closed on a non-string retain_mission", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = mock(() =>
+      Promise.resolve({
+        bank_id: "test-bank",
+        config: { retain_mission: 42 },
+        overrides: {},
+      })
+    );
+
+    const result = await client.getBankExtractionInputs();
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("retain_mission");
+    sdk.getBankConfig = original;
+  });
+
+  it("returns a formatted error on SDK failure", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = mock(() => Promise.reject(new HindsightError("getBankConfig failed", 404)));
+
+    const result = await client.getBankExtractionInputs();
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("404");
+    expect(result.error).toContain("test-bank");
+    sdk.getBankConfig = original;
+  });
+
+  it("times out when the request does not settle", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = createAbortableGetBankConfig();
+
+    const result = await client.getBankExtractionInputs(undefined, 100);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Operation timed out after 100ms");
+    sdk.getBankConfig = original;
+  });
+
+  it("reports cancellation when the caller aborts", async () => {
+    const client = new HindsightClientWrapper(testConfig);
+    const sdk = (client as unknown as { client: { getBankConfig: unknown } }).client;
+    const original = sdk.getBankConfig;
+    sdk.getBankConfig = createAbortableGetBankConfig();
+
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 10);
+
+    const result = await client.getBankExtractionInputs(controller.signal, 5000);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Operation cancelled");
+    sdk.getBankConfig = original;
+  });
+});
+
+// ============================================
+// importDocuments / getOperationStatus (HTTP boundary)
+// ============================================
+
+/**
+ * Install a fetch stub at the HTTP boundary so the generated SDK and this
+ * wrapper's unwrapping are both exercised for real. Returns the recorded calls.
+ */
+function stubHttp(json: unknown, status = 200) {
+  const calls: Array<{ url: string; method: string }> = [];
+  globalThis.fetch = mock(async (input: Request | string, init?: RequestInit) => {
+    const request = typeof input === "string" ? input : input.url;
+    const method = init?.method ?? (typeof input === "string" ? "GET" : input.method);
+    calls.push({ url: request, method });
+    return new Response(JSON.stringify(json), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }) as unknown as typeof fetch;
+  return calls;
+}
+
+describe("importDocuments", () => {
+  it("returns the operation id from the server response", async () => {
+    const calls = stubHttp({ operation_id: "op-1", status: "completed" });
+    const client = new HindsightClientWrapper(testConfig);
+
+    const result = await client.importDocuments(new Uint8Array([1, 2, 3]));
+
+    expect(result).toEqual({ success: true, operationId: "op-1" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain(`/banks/${testConfig.bankId}/document-transfer`);
+    expect(calls[0]?.method).toBe("POST");
+  });
+
+  it("fails when the accepted response carries no operation id", async () => {
+    stubHttp({ status: "pending" });
+    const client = new HindsightClientWrapper(testConfig);
+
+    const result = await client.importDocuments(new Uint8Array([1]));
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("import response did not include an operation id");
+  });
+});
+
+describe("getOperationStatus", () => {
+  it("returns the reported status without waiting or polling", async () => {
+    const calls = stubHttp({ operation_id: "op-1", status: "completed" });
+    const client = new HindsightClientWrapper(testConfig);
+
+    const result = await client.getOperationStatus("op-1");
+
+    expect(result).toEqual({ success: true, status: "completed" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain(`/banks/${testConfig.bankId}/operations/op-1`);
+  });
+
+  it("fails when the response carries no status", async () => {
+    stubHttp({ operation_id: "op-1" });
+    const client = new HindsightClientWrapper(testConfig);
+
+    const result = await client.getOperationStatus("op-1");
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("operation status response is missing status");
+  });
+});

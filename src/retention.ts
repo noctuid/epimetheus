@@ -22,6 +22,9 @@ import {
   type SessionEntry,
   type SessionHeader,
 } from "./document";
+import { dispatchSessionIngestion, type SessionIngestionOptions } from "./extraction/dispatch";
+import { enrollSourceExtractionMethod } from "./extraction/enrollment";
+import { resolveLiveExtractionId } from "./live-extraction/store";
 import {
   buildMetaFile,
   FLUSH_BLOCKED_NO_EXTRA_CONTEXT,
@@ -29,6 +32,7 @@ import {
   type HindsightMeta,
   isExtraContextSet,
   type MetaFile,
+  resolveExtractionMethod,
   shouldSessionBeRetained,
   writeMetaFile,
 } from "./meta";
@@ -237,12 +241,7 @@ export async function flushCurrentSession(
   client: HindsightClientWrapper,
   ctx: ExtensionContext,
   signal?: AbortSignal,
-  options?: {
-    notifyNoWork?: boolean;
-    autoFlush?: boolean;
-    surfaceBlocks?: boolean;
-    notifySuccess?: boolean;
-  }
+  options?: SessionIngestionOptions & { notifyNoWork?: boolean }
 ): Promise<void> {
   try {
     recoverStaleInflightClaims(sessionId);
@@ -253,10 +252,21 @@ export async function flushCurrentSession(
 
   let sessionHadPendingWork = false;
 
-  if (hasPendingFlag(sessionId)) {
+  // A live session can need a flush with no pending marker (for example when a
+  // receipt needs its single status check).
+  let hasLiveWork = false;
+  try {
+    hasLiveWork = resolveLiveExtractionId(sessionId) !== null;
+  } catch {
+    hasLiveWork = true;
+  }
+
+  if (hasPendingFlag(sessionId) || options?.fresh || hasLiveWork) {
     if (sessionPath && existsSync(sessionPath)) {
       await parseAndUpsertSession(sessionPath, sessionId, config, client, ctx, signal, {
-        requirePending: true,
+        requirePending: !options?.fresh,
+        fresh: options?.fresh,
+        metadataWriter: options?.metadataWriter,
         autoFlush: options?.autoFlush,
         surfaceBlocks: options?.surfaceBlocks,
         notifySuccess: options?.notifySuccess,
@@ -548,18 +558,7 @@ function buildSessionUpsertParams(
 // parseAndUpsertSession (unified flush path)
 // ============================================
 
-/**
- * Parse a session file and upsert to Hindsight.
- *
- * Uses live session state only for fast pre-checks. If state is missing or
- * malformed, falls back to parsing the session file. After parsing, derives
- * all metadata from the parsed entries + config (not from stale parsed artifacts).
- *
- * After a successful upsert:
- * - Writes `.messages.jsonl` (review/export artifact)
- * - Writes `.meta.json` (parsed artifact manifest for review/export)
- * - Updates live session state from parsed metadata
- */
+/** Dispatch authoritative source to its sticky method; never fall back from custom extraction. */
 export async function parseAndUpsertSession(
   sessionPath: string,
   sessionId: string,
@@ -567,12 +566,42 @@ export async function parseAndUpsertSession(
   client: HindsightClientWrapper,
   ctx: ExtensionContext,
   signal?: AbortSignal,
-  options?: {
-    requirePending?: boolean;
-    autoFlush?: boolean;
-    surfaceBlocks?: boolean;
-    notifySuccess?: boolean;
-  }
+  options?: SessionIngestionOptions
+): Promise<void> {
+  return dispatchSessionIngestion({
+    sessionPath,
+    sessionId,
+    config,
+    client,
+    ctx,
+    signal,
+    options,
+    retain: (retainOptions) =>
+      parseAndUpsertRetainSession(
+        sessionPath,
+        sessionId,
+        config,
+        client,
+        ctx,
+        signal,
+        retainOptions
+      ),
+  });
+}
+
+/**
+ * Reparse source and replace the Retain document. Successful upserts refresh
+ * `.messages.jsonl`, `.meta.json`, and live state from source/config metadata;
+ * failed upserts restore claimed work without overwriting concurrent changes.
+ */
+async function parseAndUpsertRetainSession(
+  sessionPath: string,
+  sessionId: string,
+  config: HindsightConfig,
+  client: HindsightClientWrapper,
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+  options?: SessionIngestionOptions
 ): Promise<void> {
   // Fast-path blocking checks using live state
   const preCheck = preFlushCheck(sessionId, config);
@@ -625,6 +654,15 @@ export async function parseAndUpsertSession(
       );
     }
     const hindsightMeta = getHindsightMeta(entries);
+    const method = resolveExtractionMethod(entries, config);
+    if (method.status === "invalid") {
+      throw new Error(
+        "Invalid recorded extraction method; repair it with /hindsight extraction-method"
+      );
+    }
+    if (method.method !== "retain") {
+      throw new Error("Extraction method changed; rerun using the selected method");
+    }
     const liveState = preCheck.liveState;
 
     // After parsing, session file is the sole authority for retention.
@@ -763,6 +801,17 @@ export async function parseAndUpsertSession(
       },
       parsedSessionId
     );
+
+    // Persist the first actual selection, never merely on resume or parsing.
+    const extractionMethod = enrollSourceExtractionMethod({
+      sessionPath,
+      sessionId,
+      config,
+      ctx,
+      expectedMethod: "retain",
+      metadataWriter: options?.metadataWriter,
+    });
+    meta.extractionMethod = extractionMethod;
 
     // Network call
     await upsertToHindsight(client, upsertParams, config, signal, resolvedProjectName);

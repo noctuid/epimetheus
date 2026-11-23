@@ -47,7 +47,7 @@ import {
   listJsonFiles,
 } from "./queue-paths";
 
-export { ensureQueueDir, getQueueDir, getSessionQueueDir };
+export { getQueueDir };
 
 /**
  * Queue entry for tool-initiated retains (hindsight_retain tool).
@@ -222,11 +222,60 @@ export interface QueueClaim {
  * New markers created during the claim are untouched (they're in pending/ not in the claim dir).
  */
 export function claimPendingFlag(sessionId: string): QueueClaim | null {
-  const pendingDir = getPendingDir(sessionId);
-  const tokenIds = listJsonFiles(pendingDir);
+  const tokenIds = getPendingMarkerIds(sessionId);
   if (tokenIds.length === 0) return null;
 
   return finalizeClaim(claimFiles("pending", sessionId, tokenIds));
+}
+
+/** Pending marker IDs currently visible; later claims can race with this snapshot. */
+export function getPendingMarkerIds(sessionId: string): string[] {
+  return listJsonFiles(getPendingDir(sessionId));
+}
+
+/**
+ * Pending marker IDs created at or before a cutoff. Used to claim only the
+ * markers a completed archive satisfies while keeping newer work untouched.
+ * Markers with missing/unparseable timestamps are never claimed.
+ */
+export function getPendingMarkerIdsCreatedBefore(sessionId: string, cutoffMs: number): string[] {
+  if (!Number.isFinite(cutoffMs)) return [];
+  return getPendingMarkerIds(sessionId).filter((id) => {
+    try {
+      const marker = JSON.parse(readFileSync(getPendingTokenPath(sessionId, id), "utf8"));
+      const createdAt = typeof marker.createdAt === "string" ? Date.parse(marker.createdAt) : NaN;
+      return Number.isFinite(createdAt) && createdAt <= cutoffMs;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Claim only markers covered by a completed extraction, preserving newer work. */
+export function claimCoveredPendingFlags(
+  sessionId: string,
+  coveredMarkerIds: readonly string[]
+): QueueClaim | null {
+  const covered = new Set(coveredMarkerIds);
+  const tokenIds = getPendingMarkerIds(sessionId).filter((id) => covered.has(id));
+  if (tokenIds.length === 0) return null;
+  return finalizeClaim(claimFiles("pending", sessionId, tokenIds));
+}
+
+/** Oldest valid pending timestamp, for sequential pending-session scheduling. */
+export function getOldestPendingCreatedAt(sessionId: string): number | null {
+  let oldest: number | null = null;
+  for (const id of getPendingMarkerIds(sessionId)) {
+    try {
+      const marker = JSON.parse(readFileSync(getPendingTokenPath(sessionId, id), "utf8"));
+      const timestamp = typeof marker.createdAt === "string" ? Date.parse(marker.createdAt) : NaN;
+      if (Number.isFinite(timestamp)) oldest = Math.min(oldest ?? timestamp, timestamp);
+    } catch {
+      // A competing flusher can remove a marker after discovery. Unknown
+      // timestamps sort last, but their work is still discovered and claimed.
+    }
+  }
+  return oldest;
 }
 
 /**

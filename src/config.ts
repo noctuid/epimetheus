@@ -14,6 +14,13 @@ import type {
 import { type ParseError, parse as parseJsonc, printParseErrorCode } from "jsonc-parser";
 import { prefixLog } from "./constants";
 import { getDataDir } from "./data-dir";
+import {
+  DEFAULT_EXTRACTION_METHOD,
+  EXTRACTION_METHODS,
+  type ExtractionMethod,
+  isValidExtractionMethod,
+  parseExtractionMethodConfigValue,
+} from "./extraction/config";
 import { offsetToLineColumn } from "./utils";
 
 export interface RetainContent {
@@ -43,7 +50,7 @@ export interface EntityInput {
 
 export type MemoryType = "world" | "experience" | "observation";
 
-/** Observation scopes for controlling how observations are consolidated. */
+/** Observation scopes for how observations consolidate; scope tags may be globs (`topic:*`). */
 export type ObservationScopes =
   | "per_tag"
   | "combined"
@@ -90,6 +97,9 @@ const VALID_TOOL_NAMES: ToolName[] = [
   "get_extra_context",
 ];
 
+export type { ExtractionMethod } from "./extraction/config";
+export { getDefaultExtractionMethod } from "./extraction/config";
+
 export interface HindsightConfig {
   enabled: boolean;
   apiUrl: string;
@@ -121,6 +131,12 @@ export interface HindsightConfig {
   retainSessionsByDefault: boolean;
   /** When true, auto-flush events are blocked (warn instead) until extra context is set via /hindsight set-extra-context or the hindsight_set_extra_context tool. Default: false. */
   requireExtraContextBeforeFlush: boolean;
+  /** When true, no new main-agent-live extraction requests start; the in-flight request finishes and queued work is preserved. Default: false. */
+  extractionPause: boolean;
+  /** Fraction of the extraction model's context window retained as prior-run context in a shortened retry. */
+  shortenedPrefixFraction: number;
+  /** When true, silence the once-per-session warning about auto-flush replacement cost for live extraction. Default: false. */
+  suppressAutoFlushCostWarning?: boolean;
   /** When true, enable verbose diagnostics such as parse timing and active-tools reporting. Default: false. */
   debug: boolean;
   entities: EntityInput[];
@@ -131,6 +147,16 @@ export interface HindsightConfig {
   autoFlushSessionOn: Array<"switch" | "fork" | "reload" | "compact" | "quit" | "tree">;
   /** Auto-flush pending work beyond the current active session when these events occur. Currently supports "quit" and "startup". */
   autoFlushPendingOn: Array<"quit" | "startup">;
+  /**
+   * Default extraction method for sessions with no recorded selection.
+   * Optional in hand-constructed configs; `loadConfig` always sets "retain".
+   */
+  defaultExtractionMethod?: ExtractionMethod;
+  /**
+   * Inject the reasoning-economy guideline (draft each memory at most once)
+   * into the extraction prompt. Default: true.
+   */
+  extractionDraftOnce?: boolean;
 }
 
 const VALID_MEMORY_TYPES = ["world", "experience", "observation"] as const;
@@ -202,11 +228,16 @@ const DEFAULT_CONFIG: HindsightConfig = {
   autoFlushPendingOn: ["quit"],
   retainSessionsByDefault: true,
   requireExtraContextBeforeFlush: false,
+  extractionPause: false,
+  shortenedPrefixFraction: 0.3,
+  extractionDraftOnce: true,
+  suppressAutoFlushCostWarning: false,
   entities: [],
   observationScopes: null,
   statusHealthy: "🧠",
   statusUnhealthy: "🤯",
   debug: false,
+  defaultExtractionMethod: "retain",
 };
 
 // Config keys that can be set via env vars or config file
@@ -239,6 +270,10 @@ const VALID_CONFIG_KEYS = new Set<keyof HindsightConfig>([
   "toolFilter",
   "retainSessionsByDefault",
   "requireExtraContextBeforeFlush",
+  "extractionPause",
+  "shortenedPrefixFraction",
+  "extractionDraftOnce",
+  "suppressAutoFlushCostWarning",
   "debug",
   "entities",
   "observationScopes",
@@ -246,6 +281,7 @@ const VALID_CONFIG_KEYS = new Set<keyof HindsightConfig>([
   "statusUnhealthy",
   "autoFlushSessionOn",
   "autoFlushPendingOn",
+  "defaultExtractionMethod",
 ]);
 
 function parseBoolean(
@@ -583,6 +619,9 @@ function setConfigValue(
     case "autoRecallPersist":
     case "retainSessionsByDefault":
     case "requireExtraContextBeforeFlush":
+    case "extractionDraftOnce":
+    case "extractionPause":
+    case "suppressAutoFlushCostWarning":
     case "debug": {
       if (typeof value === "boolean") {
         config[key] = value;
@@ -628,6 +667,18 @@ function setConfigValue(
       const result = parseTimerDelay(value, DEFAULT_CONFIG.recallTimeoutMs, key);
       config[key] = result.value;
       return result.warning;
+    }
+    case "shortenedPrefixFraction": {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        config[key] = value;
+        return;
+      }
+      const num = Number.parseFloat(String(value));
+      if (Number.isFinite(num)) {
+        config[key] = num;
+        return;
+      }
+      return `Invalid number for ${key}: "${String(value)}". Using default: ${DEFAULT_CONFIG.shortenedPrefixFraction}.`;
     }
     case "hindsightContextMaxLength":
     case "recallMaxQueryChars": {
@@ -856,6 +907,11 @@ function setConfigValue(
       }
       config[key] = value as ObservationScopes;
       return;
+    }
+    case "defaultExtractionMethod": {
+      const parsed = parseExtractionMethodConfigValue(value);
+      config[key] = parsed.value;
+      return parsed.warning;
     }
     case "apiUrl":
     case "apiKey":
@@ -1274,6 +1330,26 @@ export function loadConfig(extensionsDir?: string): {
       legacy: ["PI_HINDSIGHT_REQUIRE_EXTRA_CONTEXT_BEFORE_FLUSH"],
     },
     {
+      configKey: "extractionPause",
+      preferred: "EPIMETHEUS_EXTRACTION_PAUSE",
+      legacy: ["PI_HINDSIGHT_EXTRACTION_PAUSE"],
+    },
+    {
+      configKey: "shortenedPrefixFraction",
+      preferred: "EPIMETHEUS_SHORTENED_PREFIX_FRACTION",
+      legacy: ["PI_HINDSIGHT_SHORTENED_PREFIX_FRACTION"],
+    },
+    {
+      configKey: "extractionDraftOnce",
+      preferred: "EPIMETHEUS_EXTRACTION_DRAFT_ONCE",
+      legacy: ["PI_HINDSIGHT_EXTRACTION_DRAFT_ONCE"],
+    },
+    {
+      configKey: "suppressAutoFlushCostWarning",
+      preferred: "EPIMETHEUS_SUPPRESS_AUTO_FLUSH_COST_WARNING",
+      legacy: ["PI_HINDSIGHT_SUPPRESS_AUTO_FLUSH_COST_WARNING"],
+    },
+    {
       configKey: "retainContent",
       preferred: "EPIMETHEUS_RETAIN_CONTENT",
       legacy: ["PI_HINDSIGHT_RETAIN_CONTENT"],
@@ -1315,6 +1391,11 @@ export function loadConfig(extensionsDir?: string): {
       legacy: ["PI_HINDSIGHT_AUTO_FLUSH_PENDING_ON"],
     },
     { configKey: "debug", preferred: "EPIMETHEUS_DEBUG", legacy: ["PI_HINDSIGHT_DEBUG"] },
+    {
+      configKey: "defaultExtractionMethod",
+      preferred: "EPIMETHEUS_DEFAULT_EXTRACTION_METHOD",
+      legacy: ["PI_HINDSIGHT_DEFAULT_EXTRACTION_METHOD"],
+    },
   ];
 
   const envVars: string[] = [];
@@ -1447,7 +1528,17 @@ export function validateConfig(config: HindsightConfig): {
     );
     config.recallTimeoutMs = DEFAULT_CONFIG.recallTimeoutMs;
   }
-
+  if (
+    typeof config.shortenedPrefixFraction !== "number" ||
+    !Number.isFinite(config.shortenedPrefixFraction) ||
+    config.shortenedPrefixFraction <= 0 ||
+    config.shortenedPrefixFraction > 1
+  ) {
+    warnings.push(
+      `shortenedPrefixFraction must be greater than 0 and at most 1. Using default: ${DEFAULT_CONFIG.shortenedPrefixFraction}.`
+    );
+    config.shortenedPrefixFraction = DEFAULT_CONFIG.shortenedPrefixFraction;
+  }
   // Valid content types per retainContent role
   const VALID_RETAIN_CONTENT: Record<string, string[]> = {
     user: ["text", "image"],
@@ -1746,13 +1837,9 @@ export function validateConfig(config: HindsightConfig): {
   if (observationScopesInvalid) {
     errors.push(`${observationScopesReason}. Using default (null).`);
     config.observationScopes = DEFAULT_CONFIG.observationScopes;
-  } else if (config.observationScopes === null) {
-    // Only push the generic "is required" error when it was genuinely unset,
-    // not when a specific reason was already surfaced above.
-    errors.push(
-      "observationScopes is required (must be a preset string or an array of tag arrays)"
-    );
   }
+  // null is valid: no scopes are sent and the bank's default_observation_scopes
+  // applies to the retain.
 
   // Validate autoRecallRole
   {
@@ -1862,6 +1949,18 @@ export function validateConfig(config: HindsightConfig): {
         '"quit" is present in both autoFlushSessionOn and autoFlushPendingOn; the pending flush takes precedence and the active-session quit flush is skipped to avoid duplicate work.'
       );
     }
+  }
+
+  // Normalize the extraction-method selection. An absent value defaults to
+  // Retain; an invalid value is an error so the extension fails closed instead
+  // of silently falling back to ordinary Retain.
+  if (config.defaultExtractionMethod === undefined) {
+    config.defaultExtractionMethod = DEFAULT_EXTRACTION_METHOD;
+  } else if (!isValidExtractionMethod(config.defaultExtractionMethod)) {
+    errors.push(
+      `defaultExtractionMethod: invalid value ${JSON.stringify(config.defaultExtractionMethod)}. Expected one of: ${EXTRACTION_METHODS.join(", ")}.`
+    );
+    config.defaultExtractionMethod = DEFAULT_EXTRACTION_METHOD;
   }
 
   // Warn if autoRecallDisplay is true but autoRecallPersist is false

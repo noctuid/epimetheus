@@ -26,7 +26,7 @@ On every session flush, epimetheus reparses the Pi session JSONL file for conver
 
 ### Source ownership boundary
 
-A native `custom` entry with `customType: "hindsight-ignore-prior"` and `data: { version: 1 }` marks copied history. Everything before the last such marker in physical file order is out of scope for ingestion and extraction, across all branches. A malformed or unsupported payload blocks ingestion instead of widening the range. Users add the marker through third-party extensions that perform session rotation with some messages copied over (see the README).
+A native `custom` entry with `customType: "hindsight-ignore-prior"` and `data: { version: 1 }` marks copied history. Everything before the last such marker in physical file order is out of scope for ingestion and extraction, across all branches. A malformed or unsupported payload blocks ingestion instead of widening the range. Users add the marker through third-party extensions that perform session rotation with some messages copied over (see [Session Rotation Marker](../reference.md#session-rotation-marker)).
 
 ### Explicit tool retains
 

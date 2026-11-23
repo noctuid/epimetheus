@@ -6,7 +6,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { HindsightClientWrapper } from "../client";
 import type { HindsightConfig } from "../config";
 import type { RecallMessageDetails } from "../index";
-import { getHindsightMeta, shouldSessionBeRetained } from "../meta";
+import { getHindsightMeta, resolveExtractionMethod, shouldSessionBeRetained } from "../meta";
 import { findProjectConfigFile, resolveProjectConfig, resolveProjectName } from "../project-config";
 import { getPendingWorkCount } from "../retention";
 import { DEGRADED_REASON_PENDING, getDegradedReason, isOperationalReady } from "../runtime-state";
@@ -86,6 +86,10 @@ export function createStatusSubcommand(
       const sessionEntries = ctx.sessionManager.getEntries();
       const retained = shouldSessionBeRetained(sessionEntries, config);
       lines.push(`  Retained: ${retained ? "yes" : "no"}`);
+      const method = resolveExtractionMethod(sessionEntries, config);
+      lines.push(
+        `  Extraction method: ${method.status === "resolved" ? `${method.method} (${method.source})` : "invalid; use /hindsight extraction-method to repair"}`
+      );
       const meta = getHindsightMeta(sessionEntries);
       const tags = meta?.tags ?? [];
       lines.push(`  Tags: ${tags.length > 0 ? tags.join(", ") : "none"}`);
@@ -121,6 +125,9 @@ export function createStatusSubcommand(
       lines.push(`  Auto-retain: ${config.autoRetainEnabled ? "enabled" : "disabled"}`);
       lines.push(`  Auto-flush session on: ${config.autoFlushSessionOn.join(", ") || "(none)"}`);
       lines.push(`  Auto-flush pending on: ${config.autoFlushPendingOn.join(", ") || "(none)"}`);
+      lines.push(
+        `  Auto-flush cost warning: ${config.suppressAutoFlushCostWarning ? "suppressed" : "enabled"}`
+      );
       lines.push(
         `  Require extra context: ${config.requireExtraContextBeforeFlush ? "enabled" : "disabled"}`
       );

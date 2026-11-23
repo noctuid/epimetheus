@@ -3,11 +3,27 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { HindsightClientWrapper } from "../src/client";
 import { registerCommands } from "../src/commands";
+import { getDataDir } from "../src/data-dir";
+import { parseSessionFile } from "../src/document";
+import { getActiveClaimPath, getSessionExtractionDir } from "../src/extraction/store";
 import type { RecallMessageDetails } from "../src/index";
+import { LIVE_EXTRACTION_METHOD } from "../src/live-extraction/descriptor";
+import { readExtractionPauseFlag } from "../src/live-extraction/pause";
+import { getActiveLiveRuntime, registerLiveExtraction } from "../src/live-extraction/runtime";
+import { prepareLiveSourceChunk } from "../src/live-extraction/source";
+import {
+  commitLiveBlock,
+  enqueueLiveBlock,
+  loadLiveQueue,
+  markLiveBlockFailed,
+  markLiveBlockRunning,
+} from "../src/live-extraction/store";
 import {
   markStartupReady,
   resetRegisteredHindsightTools,
@@ -16,6 +32,7 @@ import {
 } from "../src/runtime-state";
 import {
   createMockClient,
+  createMockPi,
   readToolQueueFromDisk,
   setupTempAgentDir,
   statusTestConfig,
@@ -35,6 +52,8 @@ afterEach(() => {
       require("../src/parsed-store") as typeof import("../src/parsed-store");
     const { getSessionStatePath } =
       require("../src/session-state") as typeof import("../src/session-state");
+    const { getLiveMethodDir } =
+      require("../src/live-extraction/store") as typeof import("../src/live-extraction/store");
     const { existsSync } = require("node:fs");
     const { rmSync } = require("node:fs");
     for (const p of [
@@ -44,6 +63,7 @@ afterEach(() => {
     ]) {
       if (existsSync(p)) rmSync(p, { force: true });
     }
+    rmSync(getLiveMethodDir("test-session-123"), { recursive: true, force: true });
   } catch {
     // best-effort
   }
@@ -2819,6 +2839,960 @@ describe("registerCommands", () => {
       expect(
         completions?.some((c: { value: string }) => c.value === "upsert-all-parsed") ?? false
       ).toBe(false);
+    });
+  });
+
+  describe("extraction-method subcommand", () => {
+    it("shows the recorded selection and configured default without enrolling", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      register();
+      await getHandler()("extraction-method", makeCtx());
+      expect(lastNotification?.message).toContain("Extraction method: main-agent-live");
+      expect(lastNotification?.message).toContain("Recorded selection: main-agent-live");
+      expect(lastNotification?.message).toContain("Configured default: retain");
+      expect(appendedEntries).toHaveLength(0);
+    });
+
+    it("shows none and the default for an unselected session", async () => {
+      sessionEntries = [];
+      register();
+      await getHandler()("extraction-method", makeCtx());
+      expect(lastNotification?.message).toContain("Extraction method: retain (default)");
+      expect(lastNotification?.message).toContain("Recorded selection: none");
+      expect(appendedEntries).toHaveLength(0);
+    });
+
+    it("persists an explicit selection while preserving existing metadata", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, tags: ["topic:ai"], extraContext: "fiction" },
+        },
+      ];
+      register();
+      await getHandler()("extraction-method main-agent-live", makeCtx());
+      expect(appendedEntries).toEqual([
+        {
+          customType: "hindsight-meta",
+          data: {
+            retained: true,
+            tags: ["topic:ai"],
+            extraContext: "fiction",
+            extractionMethod: "main-agent-live",
+          },
+        },
+      ]);
+      expect(lastNotification?.message).toContain('set to "main-agent-live"');
+    });
+
+    it("switches an enrolled session back to retain", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { extractionMethod: "main-agent-live" },
+        },
+      ];
+      register();
+      await getHandler()("extraction-method retain", makeCtx());
+      expect(appendedEntries[0]?.data).toEqual({ extractionMethod: "retain" });
+      expect(lastNotification?.message).toContain('set to "retain"');
+    });
+
+    it("reports when the method is already selected", async () => {
+      sessionEntries = [
+        { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "retain" } },
+      ];
+      register();
+      await getHandler()("extraction-method retain", makeCtx());
+      expect(appendedEntries).toHaveLength(0);
+      expect(lastNotification?.message).toContain("already set");
+    });
+
+    it("rejects an unknown method", async () => {
+      register();
+      await getHandler()("extraction-method bogus", makeCtx());
+      expect(lastNotification?.type).toBe("error");
+      expect(lastNotification?.message).toContain("Unknown extraction method");
+      expect(appendedEntries).toHaveLength(0);
+    });
+
+    it("refuses to switch while an extraction claim is active", async () => {
+      const sessionId = "test-session-method-claimed";
+      const claimPath = getActiveClaimPath(sessionId);
+      mkdirSync(dirname(claimPath), { recursive: true });
+      writeFileSync(claimPath, JSON.stringify({ claimId: "claim-1" }));
+      try {
+        register();
+        await getHandler()("extraction-method main-agent-live", makeCtx(sessionId));
+        expect(appendedEntries).toHaveLength(0);
+        expect(lastNotification?.type).toBe("warning");
+        expect(lastNotification?.message).toContain("Cannot switch");
+      } finally {
+        rmSync(dirname(dirname(claimPath)), { recursive: true, force: true });
+      }
+    });
+
+    it("does not create pending work when selecting a method", async () => {
+      const sessionId = "test-session-method-no-pending";
+      const { hasPendingFlag, removePendingFlag } = await import("../src/queue");
+      try {
+        sessionEntries = [
+          { type: "custom", customType: "hindsight-meta", data: { retained: true } },
+        ];
+        register();
+        await getHandler()("extraction-method main-agent-live", makeCtx(sessionId));
+        expect(hasPendingFlag(sessionId)).toBe(false);
+      } finally {
+        removePendingFlag(sessionId);
+      }
+    });
+
+    it("leaves existing pending markers untouched", async () => {
+      const sessionId = "test-session-method-pending";
+      const { hasPendingFlag, touchPendingFlag, removePendingFlag } = await import("../src/queue");
+      try {
+        await touchPendingFlag(sessionId);
+        sessionEntries = [
+          { type: "custom", customType: "hindsight-meta", data: { retained: true } },
+        ];
+        register();
+        await getHandler()("extraction-method retain", makeCtx(sessionId));
+        expect(hasPendingFlag(sessionId)).toBe(true);
+      } finally {
+        removePendingFlag(sessionId);
+      }
+    });
+
+    it("is available even when the extension is not operationally ready", async () => {
+      registerWithReady(statusTestConfig, mockClient, () => false);
+      sessionEntries = [
+        { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "retain" } },
+      ];
+      await getHandler()("extraction-method", makeCtx());
+      expect(lastNotification?.message).toContain("Extraction method: retain");
+    });
+
+    it("offers argument completions for method names", async () => {
+      register();
+      const completions = await getCompletions()("extraction-method ret");
+      expect(completions).not.toBeNull();
+      expect(completions!.some((c: { value: string }) => c.value === "retain")).toBe(true);
+      expect(completions!.some((c: { value: string }) => c.value === "main-agent-live")).toBe(
+        false
+      );
+    });
+
+    it("surfaces a malformed recorded method without enrolling or falling back", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "bogus" },
+        },
+      ];
+      register();
+      await getHandler()("extraction-method", makeCtx());
+      expect(lastNotification?.type).toBe("warning");
+      expect(lastNotification?.message).toContain("unresolved");
+      expect(lastNotification?.message).toContain('invalid ("bogus")');
+      expect(appendedEntries).toHaveLength(0);
+    });
+
+    it("lets an explicit selection repair a malformed recorded method", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "bogus" },
+        },
+      ];
+      register();
+      await getHandler()("extraction-method retain", makeCtx());
+      expect(appendedEntries).toHaveLength(1);
+      expect(appendedEntries[0]?.data).toEqual({ retained: true, extractionMethod: "retain" });
+    });
+
+    it("keeps a custom selection behind a later tags-only metadata entry", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+        { type: "custom", customType: "hindsight-meta", data: { tags: ["later"] } },
+      ];
+      register();
+      await getHandler()("extraction-method", makeCtx());
+      expect(lastNotification?.message).toContain("Extraction method: main-agent-live");
+      expect(lastNotification?.message).toContain("Recorded selection: main-agent-live");
+      expect(appendedEntries).toHaveLength(0);
+    });
+
+    it("lets an explicit retain selection override a sticky custom choice behind tags-only metadata", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+        { type: "custom", customType: "hindsight-meta", data: { tags: ["later"] } },
+      ];
+      register();
+      await getHandler()("extraction-method retain", makeCtx());
+      expect(appendedEntries).toHaveLength(1);
+      expect(appendedEntries[0]?.data).toEqual({ tags: ["later"], extractionMethod: "retain" });
+    });
+  });
+
+  describe("live extraction commands", () => {
+    it("pauses and resumes extraction without network work", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const config = { ...statusTestConfig };
+      register(config);
+      await getHandler()("extract-pause", makeCtx());
+      expect(config.extractionPause).toBe(true);
+      expect(lastNotification?.message).toContain("paused");
+
+      await getHandler()("extract-resume", makeCtx());
+      expect(config.extractionPause).toBe(false);
+      expect(lastNotification?.message).toContain("resumed");
+    });
+
+    it("persists extract-pause before the data dir exists", async () => {
+      const agentDir = mkdtempSync(join(tmpdir(), "epimetheus-commands-pause-"));
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      try {
+        expect(existsSync(getDataDir())).toBe(false);
+        sessionEntries = [
+          {
+            type: "custom",
+            customType: "hindsight-meta",
+            data: { retained: true, extractionMethod: "main-agent-live" },
+          },
+        ];
+        const config = { ...statusTestConfig };
+        register(config);
+        await getHandler()("extract-pause", makeCtx());
+        expect(config.extractionPause).toBe(true);
+        expect(existsSync(join(getDataDir(), "extraction-paused"))).toBe(true);
+        expect(readExtractionPauseFlag()).toBe(true);
+      } finally {
+        if (previousAgentDir === undefined) {
+          delete process.env.PI_CODING_AGENT_DIR;
+        } else {
+          process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        }
+        rmSync(agentDir, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps extract-pause and extract-resume available when not ready", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const config = { ...statusTestConfig };
+      registerWithReady(config, mockClient, () => false);
+      await getHandler()("extract-pause", makeCtx());
+      expect(config.extractionPause).toBe(true);
+      expect(lastNotification?.message).not.toContain("operational commands");
+    });
+
+    it("blocks extract-retry and extract-redo until operationally ready", async () => {
+      registerWithReady({ ...statusTestConfig }, mockClient, () => false);
+      await getHandler()("extract-retry", makeCtx());
+      expect(lastNotification?.message).toContain("operational commands");
+      await getHandler()("extract-redo", makeCtx());
+      expect(lastNotification?.message).toContain("operational commands");
+    });
+
+    it("keeps extract-status available and discloses unreadable display history", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const displayPath = join(getSessionExtractionDir("test-session-123"), "display-records");
+      mkdirSync(dirname(displayPath), { recursive: true });
+      writeFileSync(displayPath, "not a directory");
+      try {
+        register({ ...statusTestConfig, defaultExtractionMethod: "main-agent-live" });
+        const ctx = makeCtx();
+        (ctx.sessionManager as unknown as { getBranch: () => unknown }).getBranch = () =>
+          sessionEntries;
+        await getHandler()("extract-status", ctx);
+        const message = lastNotification?.message ?? "";
+        // The report still renders and marks the saved history unknown/partial.
+        expect(message).toContain("Hindsight live extraction");
+        expect(message).toContain("Display history: partial/unknown");
+        expect(message).toContain("may omit saved blocks");
+      } finally {
+        rmSync(displayPath, { force: true });
+      }
+    });
+
+    it("warns when extract-retry is used on a session that is not live", async () => {
+      sessionEntries = [];
+      register();
+      await getHandler()("extract-retry", makeCtx());
+      expect(lastNotification?.message).toContain("does not select main-agent-live");
+    });
+
+    it("runs extract-retry, extract-redo, and extract-step against exactly one block", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const livePi = createMockPi();
+      registerLiveExtraction({
+        pi: livePi,
+        config: { ...statusTestConfig },
+        client: createMockClient(),
+        isReady: () => true,
+      });
+      const runtime = getActiveLiveRuntime();
+      if (!runtime) throw new Error("expected a registered live runtime");
+      const retrySpy = mock((_sessionId: string, _ctx: unknown, _retry?: boolean) => {});
+      const redoSpy = mock(
+        (
+          _sessionId: string,
+          _ctx: unknown,
+          _target?: string,
+          _expected?: { mode: string; attempt: number }
+        ) => {}
+      );
+      runtime.requestProcessing = retrySpy as unknown as typeof runtime.requestProcessing;
+      runtime.requestExtractOne = redoSpy as unknown as typeof runtime.requestExtractOne;
+
+      register();
+      await getHandler()("extract-retry", makeCtx());
+      expect(retrySpy).toHaveBeenCalledTimes(1);
+      expect(retrySpy.mock.calls[0]?.[2]).toBe(true);
+
+      // A real queue: one extracted block, then two queued runs behind it.
+      await withTempDir(async (tmpDir) => {
+        const sessionPath = writeSessionFile(tmpDir, "test-session-123", {
+          messages: [
+            { role: "user", content: [{ type: "text", text: "Hello there" }] },
+            { role: "assistant", content: [{ type: "text", text: "Hi" }] },
+          ],
+        });
+        const parsed = parseSessionFile(sessionPath);
+        const entryIds = parsed.entries
+          .filter((entry) => entry.type === "message" && entry.message)
+          .map((entry) => entry.id);
+        const chunk = prepareLiveSourceChunk({
+          entries: parsed.entries,
+          entryIds,
+          config: statusTestConfig,
+          boundaryId: entryIds.at(-1),
+        });
+        const enqueue = (blockId: string): void => {
+          enqueueLiveBlock("test-session-123", {
+            method: LIVE_EXTRACTION_METHOD,
+            session_id: "test-session-123",
+            source_session_file: sessionPath,
+            block_id: blockId,
+            extraction_id: "2026-01-01T00-00-00.000Z-deadbeef",
+            start_entry_id: entryIds[0] as string,
+            end_entry_id: entryIds.at(-1) as string,
+            current_anchor_entry_id: entryIds.at(-1) as string,
+            native_entry_ids: entryIds,
+            cwd: parsed.header.cwd,
+            bank_id: statusTestConfig.bankId,
+            source_chunk: chunk,
+            request: { model: "faux-model", provider: "faux", api: "faux" },
+            created_at: new Date().toISOString(),
+          });
+        };
+        const commit = (blockId: string): void => {
+          markLiveBlockRunning("test-session-123", blockId);
+          const ref = { chunk_id: chunk.chunk_id, memory_id: 1 };
+          commitLiveBlock("test-session-123", blockId, {
+            mode: "extract",
+            result: {
+              memories: [
+                {
+                  ref,
+                  what: "A committed live memory.",
+                  start: null,
+                  end: null,
+                  when: null,
+                  where: null,
+                  significance: null,
+                  hindsight_text: "A committed live memory.",
+                  supporting_items: [],
+                  fact_type: "world",
+                  context: "test",
+                  source_refs: [{ chunk_id: chunk.chunk_id, content_index: 0 }],
+                  occurred_start: null,
+                  occurred_end: null,
+                  possible_earliest: null,
+                  possible_latest: null,
+                  entities: [],
+                  labels: [],
+                  causal_relations: [],
+                },
+              ],
+              changes: { created: [ref], updated: [], removed: [] },
+            },
+          });
+        };
+        enqueue("block-a");
+        commit("block-a");
+        enqueue("block-b");
+        enqueue("block-c");
+
+        // The confirmation comes first; declining changes nothing.
+        confirmResult = false;
+        await getHandler()("extract-redo", makeCtx());
+        expect(redoSpy).not.toHaveBeenCalled();
+        expect(lastNotification?.message).toContain("cancelled");
+
+        // extract-redo defaults to the newest extracted block; extract-step
+        // to the oldest unextracted run. The confirmed operation class travels
+        // with the submission (true = replace, false = extract-only).
+        confirmResult = true;
+        await getHandler()("extract-redo", makeCtx());
+        expect(redoSpy).toHaveBeenCalledTimes(1);
+        expect(redoSpy.mock.calls[0]?.[2]).toBe("block-a");
+        expect(redoSpy.mock.calls[0]?.[3]).toEqual({ mode: "reroll", attempt: 1 });
+        await getHandler()("extract-step", makeCtx());
+        expect(redoSpy.mock.calls[1]?.[2]).toBe("block-b");
+        expect(redoSpy.mock.calls[1]?.[3]).toEqual({ mode: "extract", attempt: 0 });
+
+        // Block positions and block ids both name exactly one block.
+        await getHandler()("extract-redo 1", makeCtx());
+        expect(redoSpy.mock.calls[2]?.[2]).toBe("block-a");
+        await getHandler()("extract-step 2", makeCtx());
+        expect(redoSpy.mock.calls[3]?.[2]).toBe("block-b");
+
+        // A run cannot extract while earlier runs are still unextracted.
+        await getHandler()("extract-step 3", makeCtx());
+        expect(redoSpy).toHaveBeenCalledTimes(4);
+        expect(lastNotification?.message).toContain("earlier run(s) are still unextracted");
+
+        // Unknown targets change nothing.
+        await getHandler()("extract-redo block-123", makeCtx());
+        expect(redoSpy).toHaveBeenCalledTimes(4);
+        expect(lastNotification?.message).toContain("Not a main-agent-live block");
+      });
+    });
+
+    it("aborts a confirmed extract-only step when the block completes during confirmation", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const livePi = createMockPi();
+      registerLiveExtraction({
+        pi: livePi,
+        config: { ...statusTestConfig },
+        client: createMockClient(),
+        isReady: () => true,
+      });
+      const runtime = getActiveLiveRuntime();
+      if (!runtime) throw new Error("expected a registered live runtime");
+      const redoSpy = mock(
+        (
+          _sessionId: string,
+          _ctx: unknown,
+          _target?: string,
+          _expected?: { mode: string; attempt: number }
+        ) => {}
+      );
+      runtime.requestExtractOne = redoSpy as unknown as typeof runtime.requestExtractOne;
+      register();
+
+      await withTempDir(async (tmpDir) => {
+        const sessionId = "test-session-123";
+        const sessionPath = writeSessionFile(tmpDir, sessionId, {
+          messages: [
+            { role: "user", content: [{ type: "text", text: "Hello there" }] },
+            { role: "assistant", content: [{ type: "text", text: "Hi" }] },
+          ],
+        });
+        const parsed = parseSessionFile(sessionPath);
+        const entryIds = parsed.entries
+          .filter((entry) => entry.type === "message" && entry.message)
+          .map((entry) => entry.id);
+        const chunk = prepareLiveSourceChunk({
+          entries: parsed.entries,
+          entryIds,
+          config: statusTestConfig,
+          boundaryId: entryIds.at(-1),
+        });
+        enqueueLiveBlock(sessionId, {
+          method: LIVE_EXTRACTION_METHOD,
+          session_id: sessionId,
+          source_session_file: sessionPath,
+          block_id: "block-a",
+          extraction_id: "2026-01-01T00-00-00.000Z-deadbeef",
+          start_entry_id: entryIds[0] as string,
+          end_entry_id: entryIds.at(-1) as string,
+          current_anchor_entry_id: entryIds.at(-1) as string,
+          native_entry_ids: entryIds,
+          cwd: parsed.header.cwd,
+          bank_id: statusTestConfig.bankId,
+          source_chunk: chunk,
+          request: { model: "faux-model", provider: "faux", api: "faux" },
+          created_at: new Date().toISOString(),
+        });
+        markLiveBlockRunning(sessionId, "block-a");
+
+        const ctx = makeCtx();
+        const confirmations: string[] = [];
+        (ctx.ui as unknown as { confirm: unknown }).confirm = mock(
+          async (_title: string, body: string) => {
+            confirmations.push(body);
+            // A background attempt commits while the dialog is open.
+            commitLiveBlock(sessionId, "block-a", {
+              mode: "extract",
+              result: { memories: [], changes: { created: [], updated: [], removed: [] } },
+            });
+            return true;
+          }
+        );
+        await getHandler()("extract-step", ctx);
+
+        expect(confirmations[0]).toContain("nothing existing is replaced");
+        expect(loadLiveQueue(sessionId).blocks[0]?.status).toBe("complete");
+        expect(redoSpy).not.toHaveBeenCalled();
+        expect(lastNotification?.type).toBe("warning");
+        expect(lastNotification?.message).toContain("changed while you were confirming");
+        expect(lastNotification?.message).toContain("nothing was replaced");
+      });
+    });
+
+    it("reconfirms a redo when the block completes during confirmation", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const livePi = createMockPi();
+      registerLiveExtraction({
+        pi: livePi,
+        config: { ...statusTestConfig },
+        client: createMockClient(),
+        isReady: () => true,
+      });
+      const runtime = getActiveLiveRuntime();
+      if (!runtime) throw new Error("expected a registered live runtime");
+      const redoSpy = mock(
+        (
+          _sessionId: string,
+          _ctx: unknown,
+          _target?: string,
+          _expected?: { mode: string; attempt: number }
+        ) => {}
+      );
+      runtime.requestExtractOne = redoSpy as unknown as typeof runtime.requestExtractOne;
+      register();
+
+      await withTempDir(async (tmpDir) => {
+        const sessionId = "test-session-123";
+        const sessionPath = writeSessionFile(tmpDir, sessionId, {
+          messages: [
+            { role: "user", content: [{ type: "text", text: "Hello there" }] },
+            { role: "assistant", content: [{ type: "text", text: "Hi" }] },
+          ],
+        });
+        const parsed = parseSessionFile(sessionPath);
+        const entryIds = parsed.entries
+          .filter((entry) => entry.type === "message" && entry.message)
+          .map((entry) => entry.id);
+        const chunk = prepareLiveSourceChunk({
+          entries: parsed.entries,
+          entryIds,
+          config: statusTestConfig,
+          boundaryId: entryIds.at(-1),
+        });
+        enqueueLiveBlock(sessionId, {
+          method: LIVE_EXTRACTION_METHOD,
+          session_id: sessionId,
+          source_session_file: sessionPath,
+          block_id: "block-a",
+          extraction_id: "2026-01-01T00-00-00.000Z-deadbeef",
+          start_entry_id: entryIds[0] as string,
+          end_entry_id: entryIds.at(-1) as string,
+          current_anchor_entry_id: entryIds.at(-1) as string,
+          native_entry_ids: entryIds,
+          cwd: parsed.header.cwd,
+          bank_id: statusTestConfig.bankId,
+          source_chunk: chunk,
+          request: { model: "faux-model", provider: "faux", api: "faux" },
+          created_at: new Date().toISOString(),
+        });
+        markLiveBlockRunning(sessionId, "block-a");
+        markLiveBlockFailed(sessionId, "block-a", { error: "earlier failure" });
+
+        const ctx = makeCtx();
+        const confirmations: Array<{ title: string; body: string }> = [];
+        (ctx.ui as unknown as { confirm: unknown }).confirm = mock(
+          async (title: string, body: string) => {
+            confirmations.push({ title, body });
+            if (confirmations.length === 1) {
+              // The failed block completes while the reroll dialog is open.
+              markLiveBlockRunning(sessionId, "block-a");
+              commitLiveBlock(sessionId, "block-a", {
+                mode: "extract",
+                result: { memories: [], changes: { created: [], updated: [], removed: [] } },
+              });
+            }
+            return true;
+          }
+        );
+        await getHandler()("extract-redo", ctx);
+
+        expect(confirmations).toHaveLength(2);
+        expect(confirmations[0]?.body).toContain("nothing existing is replaced");
+        expect(confirmations[1]?.title).toContain("changed while confirming");
+        expect(confirmations[1]?.body).toContain("was failed when you confirmed");
+        expect(confirmations[1]?.body).toContain("committed memories are replaced");
+        expect(redoSpy).toHaveBeenCalledTimes(1);
+        expect(redoSpy.mock.calls[0]?.[2]).toBe("block-a");
+        expect(redoSpy.mock.calls[0]?.[3]).toEqual({ mode: "reroll", attempt: 2 });
+      });
+    });
+
+    it("bare extract-redo targets the current branch, not an abandoned fork", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const livePi = createMockPi();
+      registerLiveExtraction({
+        pi: livePi,
+        config: { ...statusTestConfig },
+        client: createMockClient(),
+        isReady: () => true,
+      });
+      const runtime = getActiveLiveRuntime();
+      if (!runtime) throw new Error("expected a registered live runtime");
+      const redoSpy = mock((_sessionId: string, _ctx: unknown, _target?: string) => {});
+      runtime.requestExtractOne = redoSpy as unknown as typeof runtime.requestExtractOne;
+      register();
+      confirmResult = true;
+
+      await withTempDir(async (tmpDir) => {
+        // a1 -> a2 is an abandoned fork; a1 -> b1 is the current branch.
+        const sessionPath = join(tmpDir, "test-session-123.jsonl");
+        writeFileSync(
+          sessionPath,
+          `${JSON.stringify({ type: "session", id: "test-session-123", timestamp: "2026-01-01T00:00:00Z", cwd: "/test" })}\n` +
+            `${JSON.stringify({ type: "message", id: "a1", parentId: null, timestamp: "2026-01-01T00:00:01Z", message: { role: "user", content: [{ type: "text", text: "Hello" }] } })}\n` +
+            `${JSON.stringify({ type: "message", id: "a2", parentId: "a1", timestamp: "2026-01-01T00:00:02Z", message: { role: "assistant", content: [{ type: "text", text: "Abandoned" }] } })}\n` +
+            `${JSON.stringify({ type: "message", id: "b1", parentId: "a1", timestamp: "2026-01-01T00:00:03Z", message: { role: "assistant", content: [{ type: "text", text: "Current" }] } })}\n`
+        );
+        const parsed = parseSessionFile(sessionPath);
+        const enqueue = (blockId: string, entryIds: string[]): void => {
+          const chunk = prepareLiveSourceChunk({
+            entries: parsed.entries,
+            entryIds,
+            config: statusTestConfig,
+            boundaryId: entryIds.at(-1),
+          });
+          enqueueLiveBlock("test-session-123", {
+            method: LIVE_EXTRACTION_METHOD,
+            session_id: "test-session-123",
+            source_session_file: sessionPath,
+            block_id: blockId,
+            extraction_id: "2026-01-01T00-00-00.000Z-deadbeef",
+            start_entry_id: entryIds[0] as string,
+            end_entry_id: entryIds.at(-1) as string,
+            current_anchor_entry_id: entryIds.at(-1) as string,
+            native_entry_ids: entryIds,
+            cwd: parsed.header.cwd,
+            bank_id: statusTestConfig.bankId,
+            source_chunk: chunk,
+            request: { model: "faux-model", provider: "faux", api: "faux" },
+            created_at: new Date().toISOString(),
+          });
+          const ref = { chunk_id: chunk.chunk_id, memory_id: 1 };
+          markLiveBlockRunning("test-session-123", blockId);
+          commitLiveBlock("test-session-123", blockId, {
+            mode: "extract",
+            result: {
+              memories: [
+                {
+                  ref,
+                  what: `Memory ${blockId}.`,
+                  start: null,
+                  end: null,
+                  when: null,
+                  where: null,
+                  significance: null,
+                  hindsight_text: `Memory ${blockId}.`,
+                  supporting_items: [],
+                  fact_type: "world",
+                  context: "test",
+                  source_refs: [{ chunk_id: chunk.chunk_id, content_index: 0 }],
+                  occurred_start: null,
+                  occurred_end: null,
+                  possible_earliest: null,
+                  possible_latest: null,
+                  entities: [],
+                  labels: [],
+                  causal_relations: [],
+                },
+              ],
+              changes: { created: [ref], updated: [], removed: [] },
+            },
+          });
+        };
+        // Queue order: the abandoned fork's block is the newest overall.
+        enqueue("block-branch", ["a1", "b1"]);
+        enqueue("block-abandoned", ["a2"]);
+
+        // Without branch info the global newest stands in (unchanged).
+        await getHandler()("extract-redo", makeCtx());
+        expect(redoSpy.mock.calls[0]?.[2]).toBe("block-abandoned");
+
+        // On the current branch the abandoned fork is never the target.
+        const ctx = makeCtx();
+        (ctx.sessionManager as unknown as { getBranch: () => unknown }).getBranch = () =>
+          parsed.entries.filter((entry) => entry.id === "a1" || entry.id === "b1");
+        await getHandler()("extract-redo", ctx);
+        expect(redoSpy.mock.calls[1]?.[2]).toBe("block-branch");
+      });
+
+      getActiveLiveRuntime()?.dispose();
+    });
+
+    it("extract-retry --shortened confirms the degraded mode before retrying", async () => {
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "main-agent-live" },
+        },
+      ];
+      const livePi = createMockPi();
+      registerLiveExtraction({
+        pi: livePi,
+        config: { ...statusTestConfig },
+        client: createMockClient(),
+        isReady: () => true,
+      });
+      const runtime = getActiveLiveRuntime();
+      if (!runtime) throw new Error("expected a registered live runtime");
+      const retrySpy = mock(
+        (_sessionId: string, _ctx: unknown, _retry?: boolean, _shortened?: boolean) => {}
+      );
+      runtime.requestProcessing = retrySpy as unknown as typeof runtime.requestProcessing;
+
+      register();
+      confirmResult = false;
+      await getHandler()("extract-retry --shortened", makeCtx());
+      expect(retrySpy).not.toHaveBeenCalled();
+      expect(lastNotification?.message).toContain("cancelled");
+
+      confirmResult = true;
+      await getHandler()("extract-retry --shortened", makeCtx());
+      expect(retrySpy).toHaveBeenCalledTimes(1);
+      expect(retrySpy.mock.calls[0]?.[2]).toBe(true);
+      expect(retrySpy.mock.calls[0]?.[3]).toBe(true);
+
+      getActiveLiveRuntime()?.dispose();
+    });
+
+    it("accepts extract-backfill when the configured live default is effective", async () => {
+      sessionEntries = [{ type: "custom", customType: "hindsight-meta", data: { retained: true } }];
+      const config = {
+        ...statusTestConfig,
+        defaultExtractionMethod: "main-agent-live" as const,
+      };
+      const livePi = createMockPi();
+      registerLiveExtraction({
+        pi: livePi,
+        config,
+        client: createMockClient(),
+        isReady: () => true,
+      });
+      const runtime = getActiveLiveRuntime();
+      if (!runtime) throw new Error("expected a registered live runtime");
+      const backfillSpy = mock((_sessionId: string, _ctx: unknown) => {});
+      runtime.requestBackfill = backfillSpy as unknown as typeof runtime.requestBackfill;
+      register(config);
+
+      await getHandler()("extract-backfill", makeCtx());
+      expect(backfillSpy).toHaveBeenCalledTimes(1);
+      expect(backfillSpy.mock.calls[0]?.[0]).toBe("test-session-123");
+
+      // A recorded selection still wins over the configured default.
+      sessionEntries = [
+        {
+          type: "custom",
+          customType: "hindsight-meta",
+          data: { retained: true, extractionMethod: "retain" },
+        },
+      ];
+      await getHandler()("extract-backfill", makeCtx());
+      expect(backfillSpy).toHaveBeenCalledTimes(1);
+      expect(lastNotification?.message).toContain("does not select main-agent-live");
+
+      getActiveLiveRuntime()?.dispose();
+    });
+
+    it("reports copied fork history as covered, like the runtime", async () => {
+      const sessionId = "test-session-123";
+      await withTempDir(async (tmpDir) => {
+        const sessionPath = join(tmpDir, `${sessionId}.jsonl`);
+        const createdAt = "2026-09-02T00:00:02.000Z";
+        const entries = [
+          {
+            type: "custom",
+            id: "meta",
+            parentId: null,
+            timestamp: createdAt,
+            customType: "hindsight-meta",
+            data: { retained: true, extractionMethod: "main-agent-live" },
+          },
+          {
+            type: "message",
+            id: "u0",
+            parentId: "meta",
+            timestamp: "2026-09-02T00:00:00.000Z",
+            message: { role: "user", content: [{ type: "text", text: "copied" }] },
+          },
+          {
+            type: "message",
+            id: "a0",
+            parentId: "u0",
+            timestamp: "2026-09-02T00:00:01.000Z",
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "copied reply" }],
+            },
+          },
+        ];
+        writeFileSync(
+          sessionPath,
+          `${[{ type: "session", id: sessionId, timestamp: createdAt, cwd: "/test" }, ...entries]
+            .map((entry) => JSON.stringify(entry))
+            .join("\n")}\n`
+        );
+        const parsed = parseSessionFile(sessionPath);
+        sessionEntries = parsed.entries;
+        const config = { ...statusTestConfig };
+        const livePi = createMockPi();
+        registerLiveExtraction({
+          pi: livePi,
+          config,
+          client: createMockClient(),
+          isReady: () => true,
+        });
+        const runtime = getActiveLiveRuntime();
+        if (!runtime) throw new Error("expected a registered live runtime");
+        register(config);
+
+        const ctx = makeCtx();
+        const manager = ctx.sessionManager as unknown as Record<string, unknown>;
+        manager.getSessionFile = () => sessionPath;
+        manager.getBranch = () => parsed.entries;
+        manager.getHeader = () => parsed.header;
+        const sessionStart = (
+          livePi as unknown as { handlers: Map<string, (...args: unknown[]) => unknown> }
+        ).handlers.get("session_start");
+        await sessionStart?.({ type: "session_start", reason: "fork" }, ctx);
+
+        await getHandler()("extract-status", ctx);
+        expect(lastNotification?.message).toContain("Coverage: complete");
+        expect(lastNotification?.message).not.toContain("earlier turns not covered");
+
+        runtime.requestBackfill(sessionId, ctx);
+        expect(lastNotification?.message).toContain("No uncovered history to backfill");
+
+        getActiveLiveRuntime()?.dispose();
+      });
+    });
+
+    it("reports unknown coverage for a fork with no recorded copy point", async () => {
+      const sessionId = "test-session-123";
+      await withTempDir(async (tmpDir) => {
+        const sessionPath = join(tmpDir, `${sessionId}.jsonl`);
+        const createdAt = "2026-09-02T00:00:02.000Z";
+        const entries = [
+          {
+            type: "custom",
+            id: "meta",
+            parentId: null,
+            timestamp: createdAt,
+            customType: "hindsight-meta",
+            data: { retained: true, extractionMethod: "main-agent-live" },
+          },
+          {
+            type: "message",
+            id: "u0",
+            parentId: "meta",
+            timestamp: "2026-09-02T00:00:00.000Z",
+            message: { role: "user", content: [{ type: "text", text: "copied" }] },
+          },
+        ];
+        // A fork's header names its parent, but no copy boundary was recorded:
+        // nothing may be inferred from the timestamps.
+        writeFileSync(
+          sessionPath,
+          `${[
+            {
+              type: "session",
+              id: sessionId,
+              timestamp: createdAt,
+              cwd: "/test",
+              parentSession: "/test/parent.jsonl",
+            },
+            ...entries,
+          ]
+            .map((entry) => JSON.stringify(entry))
+            .join("\n")}\n`
+        );
+        const parsed = parseSessionFile(sessionPath);
+        sessionEntries = parsed.entries;
+        const config = { ...statusTestConfig };
+        register(config);
+
+        const ctx = makeCtx();
+        const manager = ctx.sessionManager as unknown as Record<string, unknown>;
+        manager.getSessionFile = () => sessionPath;
+        manager.getBranch = () => parsed.entries;
+        manager.getHeader = () => parsed.header;
+
+        await getHandler()("extract-status", ctx);
+        expect(lastNotification?.message).toContain("Coverage: unknown");
+        expect(lastNotification?.message).not.toContain("earlier turn");
+      });
     });
   });
 });

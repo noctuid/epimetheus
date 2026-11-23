@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  getDefaultExtractionMethod,
   type HindsightConfig,
   loadConfig,
   type ObservationScopes,
@@ -57,6 +58,8 @@ const validConfig: HindsightConfig = {
   statusHealthy: "🧠",
   retainSessionsByDefault: true,
   requireExtraContextBeforeFlush: false,
+  extractionPause: false,
+  shortenedPrefixFraction: 0.3,
   statusUnhealthy: "🤯",
   debug: false,
   autoFlushSessionOn: ["switch", "fork", "reload"],
@@ -2192,6 +2195,49 @@ describe("loadConfig", () => {
     expect(config.requireExtraContextBeforeFlush).toBe(true);
   });
 
+  // extractionPause tests
+  it("extractionPause defaults to false", () => {
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.extractionPause).toBe(false);
+  });
+
+  it("extractionPause can be set via config file", () => {
+    writeFileSync(join(TEST_DIR, "config.jsonc"), JSON.stringify({ extractionPause: true }));
+
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.extractionPause).toBe(true);
+  });
+
+  it("extractionPause can be set via EPIMETHEUS_EXTRACTION_PAUSE env var", () => {
+    process.env.EPIMETHEUS_EXTRACTION_PAUSE = "true";
+
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.extractionPause).toBe(true);
+  });
+
+  // suppressAutoFlushCostWarning tests
+  it("suppressAutoFlushCostWarning defaults to false", () => {
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.suppressAutoFlushCostWarning).toBe(false);
+  });
+
+  it("suppressAutoFlushCostWarning can be set via config file", () => {
+    writeFileSync(
+      join(TEST_DIR, "config.jsonc"),
+      JSON.stringify({ suppressAutoFlushCostWarning: true })
+    );
+
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.suppressAutoFlushCostWarning).toBe(true);
+  });
+
+  it("suppressAutoFlushCostWarning can be set via its env var", () => {
+    process.env.EPIMETHEUS_SUPPRESS_AUTO_FLUSH_COST_WARNING = "true";
+
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.suppressAutoFlushCostWarning).toBe(true);
+  });
+
   // debug tests
   it("debug defaults to false", () => {
     const { config } = loadConfig(TEST_DIR);
@@ -2454,13 +2500,11 @@ describe("loadConfig", () => {
 });
 
 describe("observationScopes", () => {
-  it("defaults to null (error — required for plugin to function)", () => {
+  it("defaults to null (valid — defers to the bank's default_observation_scopes)", () => {
     const { config } = loadConfig(TEST_DIR);
     expect(config.observationScopes).toBe(null);
     const { errors } = validateConfig(config);
-    expect(errors).toContain(
-      "epimetheus: observationScopes is required (must be a preset string or an array of tag arrays)"
-    );
+    expect(errors.filter((e) => e.includes("observationScopes"))).toEqual([]);
   });
 
   it("accepts preset string from config file", () => {
@@ -2502,7 +2546,7 @@ describe("observationScopes", () => {
     expect(config.observationScopes).toEqual([["session:abc", "user:alice"], ["project:foo"]]);
   });
 
-  it("rejects null from config file (loadConfig applies raw, validateConfig errors)", () => {
+  it("accepts null from config file (defers to the bank's default_observation_scopes)", () => {
     writeFileSync(
       join(TEST_DIR, "config.jsonc"),
       JSON.stringify({
@@ -2516,9 +2560,7 @@ describe("observationScopes", () => {
     expect(config.observationScopes).toBe(null);
     expect(warning).toBeUndefined();
     const { errors } = validateConfig(config);
-    expect(errors).toContain(
-      "epimetheus: observationScopes is required (must be a preset string or an array of tag arrays)"
-    );
+    expect(errors.filter((e) => e.includes("observationScopes"))).toEqual([]);
   });
 
   it("accepts preset string from env var", () => {
@@ -2539,7 +2581,7 @@ describe("observationScopes", () => {
     expect(config.observationScopes).toEqual([["session:abc"]]);
   });
 
-  it("rejects null from env var (loadConfig applies raw, validateConfig errors)", () => {
+  it("accepts null from env var (defers to the bank's default_observation_scopes)", () => {
     process.env.PI_HINDSIGHT_OBSERVATION_SCOPES = "null";
     process.env.HINDSIGHT_API_URL = "https://test.test";
     process.env.HINDSIGHT_API_KEY = "test-key";
@@ -2548,9 +2590,7 @@ describe("observationScopes", () => {
     expect(config.observationScopes).toBe(null);
     expect(warning).toBeUndefined();
     const { errors } = validateConfig(config);
-    expect(errors).toContain(
-      "epimetheus: observationScopes is required (must be a preset string or an array of tag arrays)"
-    );
+    expect(errors.filter((e) => e.includes("observationScopes"))).toEqual([]);
   });
 
   it("errors on invalid env var (validateConfig catches)", () => {
@@ -2683,15 +2723,13 @@ describe("validateConfig for observationScopes", () => {
     expect(result.errors).toHaveLength(0);
   });
 
-  it("errors on null observationScopes", () => {
+  it("accepts null observationScopes (defers to the bank's default_observation_scopes)", () => {
     const result = validateConfig({
       ...validConfig,
       observationScopes: null,
     });
-    expect(result.valid).toBe(false);
-    expect(result.errors).toContain(
-      "epimetheus: observationScopes is required (must be a preset string or an array of tag arrays)"
-    );
+    expect(result.valid).toBe(true);
+    expect(result.errors.filter((e) => e.includes("observationScopes"))).toEqual([]);
   });
 
   it("errors on empty top-level array", () => {
@@ -3735,5 +3773,67 @@ describe("expandAutoRecallTagGroups", () => {
       sessionCwd: "/home/user/myapp",
     });
     expect(result).toEqual([{ tags: ["project:myapp"], match: "all_strict" }]);
+  });
+});
+
+describe("extraction method configuration", () => {
+  it("defaults defaultExtractionMethod to retain", () => {
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.defaultExtractionMethod).toBe("retain");
+    expect(getDefaultExtractionMethod(config)).toBe("retain");
+  });
+
+  it("loads an explicit main-agent-live method from the config file", () => {
+    writeFileSync(
+      join(TEST_DIR, "config.json"),
+      JSON.stringify({
+        apiUrl: "https://test.test",
+        apiKey: "test-key",
+        defaultExtractionMethod: "main-agent-live",
+      })
+    );
+
+    const { config } = loadConfig(TEST_DIR);
+    expect(config.defaultExtractionMethod).toBe("main-agent-live");
+  });
+
+  it("prefers the extraction env override over the config file", () => {
+    writeFileSync(
+      join(TEST_DIR, "config.json"),
+      JSON.stringify({ defaultExtractionMethod: "retain" })
+    );
+    process.env.EPIMETHEUS_DEFAULT_EXTRACTION_METHOD = "main-agent-live";
+    try {
+      const { config, envVars } = loadConfig(TEST_DIR);
+      expect(config.defaultExtractionMethod).toBe("main-agent-live");
+      expect(envVars).toContain("EPIMETHEUS_DEFAULT_EXTRACTION_METHOD");
+    } finally {
+      delete process.env.EPIMETHEUS_DEFAULT_EXTRACTION_METHOD;
+    }
+  });
+
+  it("fails configuration for an invalid defaultExtractionMethod", () => {
+    const config: HindsightConfig = {
+      ...validConfig,
+      defaultExtractionMethod: "bogus" as unknown as HindsightConfig["defaultExtractionMethod"],
+    };
+    const result = validateConfig(config);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.includes("defaultExtractionMethod"))).toBe(true);
+    expect(config.defaultExtractionMethod).toBe("retain");
+  });
+
+  it("keeps default retain valid", () => {
+    const config: HindsightConfig = { ...validConfig, defaultExtractionMethod: "retain" };
+    const result = validateConfig(config);
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it("keeps main-agent-live valid", () => {
+    const config: HindsightConfig = { ...validConfig, defaultExtractionMethod: "main-agent-live" };
+    const result = validateConfig(config);
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
   });
 });

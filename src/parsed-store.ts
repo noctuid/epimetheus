@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { HindsightConfig } from "./config";
+import type { ExtractionMethod, HindsightConfig } from "./config";
 import { prefixLog } from "./constants";
 import { getDataDir } from "./data-dir";
 import { debugLog } from "./debug-log";
@@ -32,7 +32,12 @@ import {
   type SessionEntry,
   type SessionHeader,
 } from "./document";
-import { getHindsightMeta, type HindsightMeta, shouldSessionBeRetained } from "./meta";
+import {
+  getHindsightMeta,
+  getRecordedExtractionMethod,
+  type HindsightMeta,
+  shouldSessionBeRetained,
+} from "./meta";
 import {
   extractParentSessionId,
   getContextNameMaxLength,
@@ -108,6 +113,7 @@ export function resolveParsedSessionMetadata(
   parentSessionId: string | undefined;
   sessionCwd: string;
   sessionTimestamp: string;
+  extractionMethod?: ExtractionMethod;
 } {
   const sessionCwd = header.cwd;
   const sessionTimestamp = header.timestamp;
@@ -127,6 +133,7 @@ export function resolveParsedSessionMetadata(
     extraContext ?? undefined
   );
   const sessionUserTags = hindsightMeta?.tags ?? [];
+  const extractionMethod = getRecordedExtractionMethod(entries);
 
   return {
     sessionName,
@@ -136,6 +143,7 @@ export function resolveParsedSessionMetadata(
     parentSessionId,
     sessionCwd,
     sessionTimestamp,
+    ...(extractionMethod !== undefined ? { extractionMethod } : {}),
   };
 }
 
@@ -159,6 +167,8 @@ export interface ParsedSessionResult {
   messageCount: number;
   /** Current retention state. */
   retained: boolean;
+  /** Session-selected extraction method; parsing never enrolls a session. */
+  extractionMethod?: ExtractionMethod;
 }
 
 /**
@@ -226,6 +236,7 @@ export function parseCurrentSession(
       parentSessionId,
       sessionCwd,
       sessionTimestamp,
+      extractionMethod,
     } = resolveParsedSessionMetadata(header, entries, hindsightMeta, config);
 
     const result: ParsedSessionResult = {
@@ -240,6 +251,7 @@ export function parseCurrentSession(
       sessionTimestamp,
       messageCount: formattedMessageStrs.length,
       retained: isRetained,
+      ...(extractionMethod !== undefined ? { extractionMethod } : {}),
     };
 
     if (debug) {

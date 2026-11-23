@@ -1,0 +1,1 @@
+Your response ended without finalizing. Continue from the staged memories, fix any validation errors using only the memory tools, then call `hindsight_finalize_turn`. If nothing is supported, finalize the zero-memory result. Do not continue the foreground task or call inherited tools.
