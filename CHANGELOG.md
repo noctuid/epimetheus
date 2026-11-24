@@ -26,6 +26,11 @@
 ### Documentation
 
 - Reworked user docs around the new method: the README covers live extraction and links the reference; a live architecture doc and a planned (not implemented) historical-extraction guide are included, along with flush-cost, poisoning-recovery, and best-practice guidance.
+
+### Internal
+
+- CI runs the test suite with 8 parallel workers against a private `TMPDIR` that is deleted on exit, typechecks incrementally (`tsc --noEmit --incremental`), and schedules the slowest test files first. Harness-created temp dirs are now removed in `afterAll` hooks instead of leaking. `bun run ci` drops from ~37s to ~9s with identical results.
+
 ## 0.7.0
 
 ### Features

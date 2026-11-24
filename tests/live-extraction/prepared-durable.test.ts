@@ -8,7 +8,7 @@
  * guards.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -140,8 +140,22 @@ interface Harness {
   owner: string;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 function makeHarness(): Harness {
-  const dir = mkdtempSync(join(tmpdir(), "live-durable-"));
+  const dir = makeTempDir("live-durable-");
   const manager = SessionManager.create("/test/project", dir);
   const sessionId = manager.getSessionId();
   manager.appendCustomEntry("hindsight-meta", {

@@ -6,8 +6,8 @@
  * boundary is faked.
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { appendFileSync, mkdtempSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -83,12 +83,26 @@ interface SessionFixture {
   ctx: ExtensionContext;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 function makeSession(
   options: { messages?: Array<{ role: string; content: unknown }>; method?: string } = {}
 ): SessionFixture {
   sequence += 1;
   const sessionId = `live-integration-${sequence}`;
-  const dir = mkdtempSync(join(tmpdir(), "live-integration-session-"));
+  const dir = makeTempDir("live-integration-session-");
   const sessionPath = writeSessionFile(dir, sessionId, {
     messages: options.messages ?? [{ role: "user", content: "Hello world" }],
   });
@@ -198,7 +212,7 @@ describe("settled-run anchor and enqueue", () => {
   it("does not enqueue when the source session is not retained", () => {
     sequence += 1;
     const sessionId = `live-integration-${sequence}`;
-    const dir = mkdtempSync(join(tmpdir(), "live-integration-session-"));
+    const dir = makeTempDir("live-integration-session-");
     const sessionPath = writeSessionFile(dir, sessionId, {
       messages: [{ role: "user", content: "Hello world" }],
       retained: false,

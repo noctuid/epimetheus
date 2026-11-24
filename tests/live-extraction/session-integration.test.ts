@@ -6,8 +6,8 @@
  * bank-config boundary faked.
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
@@ -131,10 +131,24 @@ interface RealHarness {
   notify: ReturnType<typeof mock>;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 function makeRealHarness(
   stream: ReturnType<typeof scriptedStream> = scriptedStream([])
 ): RealHarness {
-  const dir = mkdtempSync(join(tmpdir(), "live-session-"));
+  const dir = makeTempDir("live-session-");
   const manager = SessionManager.create("/test/project", dir);
   const sessionId = manager.getSessionId();
   manager.appendCustomEntry("hindsight-meta", {

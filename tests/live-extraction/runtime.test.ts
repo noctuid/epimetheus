@@ -6,7 +6,7 @@
  * bank-config boundary are faked.
  */
 
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as nodeFs from "node:fs";
 import {
   appendFileSync,
@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1431,6 +1432,20 @@ interface EventHarness {
   setBranch(ids: string[] | null): void;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 /** A session file plus mock context through which real handlers can be driven. */
 function makeEventHarness(
   options: {
@@ -1442,7 +1457,7 @@ function makeEventHarness(
 ): EventHarness {
   sequence += 1;
   const sessionId = `live-runtime-events-${sequence}`;
-  const dir = mkdtempSync(join(tmpdir(), "live-runtime-events-"));
+  const dir = makeTempDir("live-runtime-events-");
   const sessionPath = join(dir, `${sessionId}.jsonl`);
   const header = {
     type: "session",

@@ -7,9 +7,9 @@
  * immutable anchor and the SDK-serialized minimal tail is appended whole.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
@@ -193,11 +193,25 @@ interface Harness {
   config: HindsightConfig;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 function makeHarness(
   provider: { streamSimple: (...args: unknown[]) => unknown },
   options: { preparedSnapshot?: boolean; providerErrorOnly?: boolean } = {}
 ): Harness {
-  const dir = mkdtempSync(join(tmpdir(), "live-prepared-pipeline-"));
+  const dir = makeTempDir("live-prepared-pipeline-");
   const manager = SessionManager.create("/test/project", dir);
   const sessionId = manager.getSessionId();
   manager.appendCustomEntry("hindsight-meta", {

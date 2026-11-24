@@ -7,6 +7,7 @@
  * used. Test-only: it lives under `tests/` and is not shipped.
  */
 
+import { afterAll } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,9 +54,18 @@ export interface NativeHarness {
 
 let providerSeq = 0;
 
+/** Harness roots, removed when the importing test file finishes. */
+const roots = new Set<string>();
+
+afterAll(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  roots.clear();
+});
+
 export async function createNativeHarness(options: NativeHarnessOptions): Promise<NativeHarness> {
   const agentDir = options.agentDir;
   const root = mkdtempSync(join(tmpdir(), "live-native-"));
+  roots.add(root);
   const cwd = join(root, "cwd");
   const sessionDir = join(root, "sessions");
   mkdirSync(cwd, { recursive: true });
@@ -170,6 +180,7 @@ export async function createNativeHarness(options: NativeHarnessOptions): Promis
     async dispose() {
       await runtime.dispose();
       rmSync(root, { recursive: true, force: true });
+      roots.delete(root);
     },
   };
 }

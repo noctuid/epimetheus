@@ -6,8 +6,8 @@
  * stream and bank-config/import boundaries are faked.
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
@@ -191,6 +191,20 @@ interface Harness {
   calls: () => number;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 function makeHarness(
   options: {
     fresh?: boolean;
@@ -199,7 +213,7 @@ function makeHarness(
   } = {}
 ): Harness {
   sequence += 1;
-  const dir = mkdtempSync(join(tmpdir(), "live-conformance-"));
+  const dir = makeTempDir("live-conformance-");
   let manager: SessionManager;
   if (options.fresh) {
     const sessionId = `live-conformance-${sequence}`;
@@ -935,7 +949,7 @@ describe("disk-only display recovery", () => {
 
     // Reload with no native committed entry: only the reserved anchor plus the
     // local disk records, exactly like opening the session in a new process.
-    const dir = mkdtempSync(join(tmpdir(), "live-disk-"));
+    const dir = makeTempDir("live-disk-");
     const manager = SessionManager.create("/test/project", dir);
     const anchorId = manager.appendCustomEntry(LIVE_EXTRACTION_ENTRY_TYPE, anchorData);
     const reloadCtx = {
@@ -1039,7 +1053,7 @@ describe("display recovery with native redo records", () => {
 
     // A real reload replays every native record first, then hydrates the saved
     // copies, exactly as the renderer does.
-    const dir = mkdtempSync(join(tmpdir(), "live-native-"));
+    const dir = makeTempDir("live-native-");
     const manager = SessionManager.create("/test/project", dir);
     for (const record of nativeRecords) {
       manager.appendCustomEntry(LIVE_EXTRACTION_ENTRY_TYPE, record);

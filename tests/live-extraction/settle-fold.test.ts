@@ -6,8 +6,8 @@
  * ExtensionAPI; only the provider/bank boundary is absent (no pass is started).
  */
 
-import { afterEach, beforeEach, describe, expect, it, type mock } from "bun:test";
-import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, expect, it, type mock } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -80,6 +80,20 @@ interface Harness {
   append(entry: RawEntry): void;
 }
 
+/** Temp dirs created by the harness factories below, removed when the file finishes. */
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.add(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+});
+
 function makeHarness(
   metaData: Record<string, unknown> = {
     retained: true,
@@ -88,7 +102,7 @@ function makeHarness(
 ): Harness {
   sequence += 1;
   const sessionId = `live-fold-${sequence}`;
-  const dir = mkdtempSync(join(tmpdir(), "live-fold-"));
+  const dir = makeTempDir("live-fold-");
   const sessionPath = join(dir, `${sessionId}.jsonl`);
   const header = {
     type: "session",
