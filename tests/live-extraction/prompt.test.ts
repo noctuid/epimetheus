@@ -15,6 +15,7 @@ import {
   loadLivePrompt,
   renderLivePrompt,
 } from "../../src/live-extraction/prompt";
+import { liveMemoryToolSchemas, renderLiveToolSchemaText } from "../../src/live-extraction/tools";
 
 function inputs(overrides: Partial<LivePromptInputs> = {}): LivePromptInputs {
   return {
@@ -26,6 +27,7 @@ function inputs(overrides: Partial<LivePromptInputs> = {}): LivePromptInputs {
     CWD: "/test/project",
     CHUNK_ID: "sha256:chunk",
     SOURCE_MAPPING: "0: user message",
+    TOOL_SCHEMAS: renderLiveToolSchemaText(liveMemoryToolSchemas()),
     ...overrides,
   };
 }
@@ -44,6 +46,31 @@ describe("loadLivePrompt", () => {
     expect(rendered.main).toContain("Remember durable preferences."); // RETAIN_MISSION value
     expect(rendered.main).not.toContain("{{");
     expect(rendered.reprompt).not.toContain("{{");
+  });
+
+  it("teaches the text batch as the only route", () => {
+    const rendered = renderLivePrompt(inputs());
+    // The policy paragraph and the exact schemas are both in the instruction.
+    expect(rendered.main).toContain("Reply with ordinary text containing exactly one JSON batch");
+    expect(rendered.main).toContain('{"ops": [{"op": "finalize"}]}');
+    for (const name of [
+      "hindsight_find_memories",
+      "hindsight_read_memories",
+      "hindsight_upsert_memories",
+      "hindsight_remove_memories",
+      "hindsight_finalize_turn",
+    ]) {
+      expect(rendered.main).toContain(name);
+    }
+    // Codemode stays an untaught compatibility route.
+    expect(rendered.main).not.toContain("codemode");
+  });
+
+  it("teaches the batch protocol in the corrective reminder", () => {
+    const reprompt = loadLivePrompt().reprompt;
+    expect(reprompt).toContain("without finalizing");
+    expect(reprompt).toContain("exactly one JSON batch");
+    expect(reprompt).toContain("finalize");
   });
 });
 

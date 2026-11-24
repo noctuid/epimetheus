@@ -1,32 +1,20 @@
 /**
- * Live-extraction request-prefix projection and memory-tool declaration append.
+ * Live-extraction request-prefix projection.
  *
- * A live extraction request replays the frozen foreground prefix and appends
- * pipeline-owned memory-tool declarations. This module owns the pure projection
- * helpers (hidden declarations, forced system prompt) and the declaration append.
- *
- * Pi 1.0.4 transcripts carry system/tool deltas in the message list. The captured
- * leading system message already holds the inherited prepared declarations, so
- * memory schemas are always appended as a tail `SystemMessage.toolsAdded` delta;
- * the request tool list is never rewritten. Providers that cannot anchor the
- * delta consolidate it into the earlier wire prefix, which is reported as cache
- * uncertainty rather than silently assumed.
+ * A live extraction request replays the frozen foreground prefix. This module
+ * owns the pure projection helpers that rebuild the request-time head (hidden
+ * declarations, forced system prompt); it never appends or rewrites tool
+ * declarations, so the replayed prefix stays wire-identical.
  *
  * Pure helpers only: no execution, no I/O, and no companion-package import.
  */
 
 import {
-  type Api,
-  type Context,
   getCurrentSystemMessage,
-  getDeclaredTools,
   getSystemMessageText,
   type Message,
-  type Model,
   type SystemMessage,
-  type Tool,
 } from "@earendil-works/pi-ai";
-import { type LiveToolSchemaInfo, renderLiveToolSchemaText } from "./tools";
 
 /* ------------------------------------------------------------------ */
 /* projection                                                          */
@@ -122,187 +110,5 @@ export function applyForcedSystemPrompt(
   return {
     messages: [head, ...messages.filter((message) => message.role !== "system")],
     forced: true,
-  };
-}
-
-/* ------------------------------------------------------------------ */
-/* memory-tool declaration append                                      */
-/* ------------------------------------------------------------------ */
-
-/** Typed prefix failure for invalid declarations. */
-export class LivePrefixError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "LivePrefixError";
-  }
-}
-
-/** Whether the provider can anchor the appended declarations at the tail. */
-export interface LiveToolAdditionCapability {
-  /** Later declarations can be anchored without rewriting the earlier prefix. */
-  anchoredAdditions: boolean;
-  /** Provider API surface, for diagnostics. */
-  api: string;
-}
-
-/** How the appended declarations reach the provider. */
-export type LiveToolAdditionMode = "system-delta" | "consolidated-system";
-
-/** Result of appending memory-tool declarations to a captured context. */
-export interface LiveToolAdditionResult {
-  context: Context;
-  mode: LiveToolAdditionMode;
-  /** True when the append may change the reusable prefix or its cache. */
-  cacheUncertain: boolean;
-  /** Human-readable uncertainty note; absent only for an anchored system delta. */
-  warning?: string;
-  /** Names of the declarations appended by this call. */
-  declaredToolNames: string[];
-}
-
-/** Structural view of the mid-conversation capability flags. */
-interface MidConversationCompat {
-  supportsMidConvoSystemMessages?: boolean;
-  supportsMidConvoToolAdditions?: boolean;
-  supportsMidConvoToolChanges?: boolean;
-  supportsAdditionalTools?: boolean;
-  supportsToolSearch?: boolean;
-}
-
-function compatOf(model: Pick<Model<Api>, "compat">): MidConversationCompat {
-  const compat: unknown = model.compat;
-  return compat !== null && typeof compat === "object" ? (compat as MidConversationCompat) : {};
-}
-
-/**
- * Tool-addition flags that matter for one API family. Each family models
- * mid-conversation additions with a different flag, so an explicit `false` on
- * the relevant flag must not be overruled by another family's absent flag.
- */
-function toolAdditionFlags(api: string): ReadonlyArray<keyof MidConversationCompat> {
-  switch (api) {
-    case "anthropic-messages":
-      return ["supportsMidConvoToolChanges"];
-    case "openai-responses":
-    case "azure-openai-responses":
-    case "openai-codex-responses":
-      return ["supportsAdditionalTools", "supportsToolSearch"];
-    default:
-      return ["supportsMidConvoToolAdditions"];
-  }
-}
-
-/**
- * Detect whether the model/provider can anchor appended tool declarations without
- * rewriting the earlier prefix. Capability comes from the model compatibility
- * flags; an absent flag is the consolidation fallback, not an error.
- */
-export function detectToolAdditionCapability(
-  model: Pick<Model<Api>, "api" | "compat">
-): LiveToolAdditionCapability {
-  const compat = compatOf(model);
-  // An absent flag means the registry does not model the capability, not that
-  // the provider lacks it: only an explicit `false` disables tail anchoring.
-  // Treating absent as unsupported folds declarations into the wire prefix and
-  // destroys prompt-cache reuse on providers that do support the tail delta.
-  const anchoredAdditions =
-    compat.supportsMidConvoSystemMessages !== false &&
-    toolAdditionFlags(model.api).some((flag) => compat[flag] !== false);
-  return { anchoredAdditions, api: model.api };
-}
-
-function toToolDeclaration(schema: LiveToolSchemaInfo): Tool {
-  if (typeof schema.name !== "string" || schema.name.length === 0) {
-    throw new LivePrefixError("memory tool declaration requires a non-empty name");
-  }
-  if (typeof schema.description !== "string" || schema.description.length === 0) {
-    throw new LivePrefixError(`memory tool ${schema.name} requires a non-empty description`);
-  }
-  return {
-    name: schema.name,
-    description: schema.description,
-    parameters: schema.parameters as Tool["parameters"],
-  };
-}
-
-/**
- * Short execution policy carried with the appended memory-tool declarations.
- *
- * The extraction request is not a foreground turn: the inherited task and any
- * tool orchestration are inactive, and only the local Hindsight memory tools may
- * run — directly, or through the `codemode` script executor. This is guidance,
- * not the execution barrier; the direct-loop dispatcher still rejects every
- * non-allowlisted call.
- */
-export const LIVE_MEMORY_TOOL_POLICY =
-  "This request extracts memories and nothing else. Use only the Hindsight memory tools: call them directly by name exactly as specified in the tool schemas below." +
-  " Any function list you were shown belongs to the foreground conversation and is entirely inert here: whatever appears in it, calling it only fails and wastes a request." +
-  " Ignore that list completely; the five schemas below plus the `codemode` script executor are the only tools that exist for this request.";
-
-/**
- * Append pipeline-owned memory-tool declarations and the short execution policy
- * as a tail system delta.
- *
- * The captured leading system message keeps the inherited prepared declarations
- * untouched; only a new trailing `SystemMessage` is added. Only an explicit
- * capability `false` consolidates the policy text and declarations into the
- * earlier wire prefix, which makes the inherited message prefix no longer
- * wire-identical and forfeits prompt-cache reuse; the caller is told honestly.
- * The context is shallow-copied and `Context.tools` is never mutated.
- */
-export function appendMemoryToolDeclarations(
-  context: Context,
-  tools: readonly LiveToolSchemaInfo[],
-  options: {
-    model: Pick<Model<Api>, "api" | "compat">;
-    /** Explicit capability override; defaults to the model compatibility flags. */
-    capability?: LiveToolAdditionCapability;
-    now?: () => number;
-  }
-): LiveToolAdditionResult {
-  if (tools.length === 0) {
-    throw new LivePrefixError("at least one memory tool declaration is required");
-  }
-  const capability = options.capability ?? detectToolAdditionCapability(options.model);
-  const declared = tools.map(toToolDeclaration);
-  const alreadyDeclared = new Set(getDeclaredTools(context.messages).map((tool) => tool.name));
-  const toAppend = declared.filter((tool) => !alreadyDeclared.has(tool.name));
-  const mode: LiveToolAdditionMode = capability.anchoredAdditions
-    ? "system-delta"
-    : "consolidated-system";
-  if (toAppend.length === 0) {
-    return {
-      context: { ...context, messages: [...context.messages] },
-      mode,
-      cacheUncertain: false,
-      declaredToolNames: [],
-    };
-  }
-
-  const now = options.now ?? Date.now;
-  const messages: Message[] = [
-    ...context.messages,
-    {
-      role: "system",
-      // The schemas ride the delta's text: system-delta rendering never emits
-      // `toolsAdded`, and the prepared replay preserves the captured tool list,
-      // so text is the one channel that always reaches the model.
-      content: `${LIVE_MEMORY_TOOL_POLICY}\n\n${renderLiveToolSchemaText(tools)}`,
-      toolsAdded: toAppend,
-      timestamp: now(),
-    },
-  ];
-  const cacheUncertain = !capability.anchoredAdditions;
-  return {
-    context: { ...context, messages },
-    mode,
-    cacheUncertain,
-    ...(cacheUncertain
-      ? {
-          warning:
-            "provider consolidates the appended system delta (policy and tool declarations) into the earlier wire prefix; the inherited message prefix is not wire-identical and prompt-cache reuse is uncertain",
-        }
-      : {}),
-    declaredToolNames: toAppend.map((tool) => tool.name),
   };
 }

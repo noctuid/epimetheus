@@ -515,7 +515,7 @@ describe("live-extraction block", () => {
     // Provider totals, cache-inclusive: input 100 + cache write 5 + cache read 10;
     // that sum is also the largest prompt, sized against the 1,000-token window.
     const accounting = "in 115 (10 cached) · out 50 · max context 115/1,000 (12%) · est. $0.0033";
-    const speed = "1 request · 0 tool calls · 6.0s · 8.3 tps";
+    const speed = "1 request · 0 memory ops · 6.0s · 8.3 tps";
     const cache = "cache miss (partial): 240/9,840 reusable tokens re-billed (2.4% miss)";
     const tally = "1 memory created · 0 updated · 0 removed";
     const review = lines.find((line) => line.startsWith("Review: "));
@@ -647,7 +647,7 @@ describe("live-extraction block", () => {
     expect(stats).toContain("12.5 tps");
     expect(stats).toContain("ttft 1.2s");
     // The extraction loop's own activity rides on the timing line.
-    expect(stats).toContain("1 request · 2 tool calls · 6.0s");
+    expect(stats).toContain("1 request · 2 memory ops · 6.0s");
   });
 
   test("wrapped fields and bullets use a hanging indent", () => {

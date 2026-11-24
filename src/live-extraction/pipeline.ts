@@ -65,7 +65,6 @@ import {
 } from "./display-types";
 import { assertLiveSourceReady, LiveGuardError, sessionLiveBankId } from "./guards";
 import { formatLiveRef, liveRefKey } from "./memory-model";
-import { appendMemoryToolDeclarations } from "./prefix";
 import type { LivePreparedPrefixSnapshot } from "./prepared-capture";
 import {
   buildPreparedTailContext,
@@ -127,7 +126,12 @@ import {
   updateLiveExtractionTask,
   verifyLiveBlockSource,
 } from "./store";
-import { createLiveMemoryTools, type LiveMemoryToolsDispatcher } from "./tools";
+import {
+  createLiveMemoryTools,
+  type LiveMemoryToolsDispatcher,
+  liveMemoryToolSchemas,
+  renderLiveToolSchemaText,
+} from "./tools";
 import type {
   LiveAttemptDelta,
   LiveMemory,
@@ -352,7 +356,9 @@ function metricsFromRecords(
     if (record.durationMs !== undefined) metric.durationMs = record.durationMs;
     if (record.ttftMs !== undefined) metric.ttftMs = record.ttftMs;
     if (record.decodeMs !== undefined) metric.decodeMs = record.decodeMs;
-    metric.toolCalls = record.output.toolCalls.length;
+    // Only requested batch ops count as memory operations; tool calls the
+    // model emits are captured as output but never executed or counted.
+    metric.toolCalls = record.batchOps ?? 0;
     if (record.stopReason !== undefined) metric.stopReason = record.stopReason;
     if (record.usage) {
       metric.usage = {
@@ -971,7 +977,7 @@ async function runBlock(
   const providerErrorOnly = completeProviderErrorOnly(attempt);
   if (providerErrorOnly) return providerErrorOnly;
   const plan = await planBlockAttempt(attempt);
-  const request = prepareBlockRequest(attempt, plan);
+  const request = prepareBlockRequest(attempt);
   const completed = await runBlockRequests(attempt, plan, request);
   const committed = commitBlockAttempt(attempt, plan, completed);
   publishBlockCompletion(attempt, plan, request, completed, committed);
@@ -1194,6 +1200,7 @@ async function planBlockAttempt(attempt: BlockAttempt): Promise<BlockPlan> {
     CWD: parsed.header.cwd,
     CHUNK_ID: chunk.chunk_id,
     SOURCE_MAPPING: buildSourceMapping(chunk),
+    TOOL_SCHEMAS: renderLiveToolSchemaText(liveMemoryToolSchemas()),
   };
   const prompt = renderLivePrompt(promptInputs);
   try {
@@ -1231,13 +1238,12 @@ async function planBlockAttempt(attempt: BlockAttempt): Promise<BlockPlan> {
 
 /**
  * Resolve the provider request: physical model/options, the routing replay
- * value, the prepared-prefix replay or source reconstruction, and the
- * memory-tool declarations. Nothing is sent here.
+ * value, and the prepared-prefix replay or source reconstruction. The
+ * extraction instruction is appended by the loop. Nothing is sent here.
  */
-function prepareBlockRequest(attempt: BlockAttempt, plan: BlockPlan): BlockRequest {
+function prepareBlockRequest(attempt: BlockAttempt): BlockRequest {
   const { options, block, descriptor } = attempt;
   const { sessionId, ctx } = options;
-  const { tools } = plan;
   const frozen = options.getFrozenCapture?.(block.block_id);
   let context: Context | undefined;
   let model: Model<Api>;
@@ -1348,7 +1354,7 @@ function prepareBlockRequest(attempt: BlockAttempt, plan: BlockPlan): BlockReque
     if (decision.ok) {
       replayPlan = decision.plan;
       replaySnapshot = preparedCandidate;
-      context = buildPreparedTailContext(preparedCandidate, tools.tools, model);
+      context = buildPreparedTailContext(preparedCandidate);
     } else {
       logLiveExtraction(
         sessionId,
@@ -1386,18 +1392,10 @@ function prepareBlockRequest(attempt: BlockAttempt, plan: BlockPlan): BlockReque
 
   let prefixReuse: LiveExtractionMetrics["prefixReuse"] = replayPlan ? "replayed-body" : undefined;
   if (!replayPlan) {
-    // Append pipeline-owned memory-tool declarations exactly once, as a tail
-    // delta where supported; the captured prefix is never rewritten.
-    const declared = appendMemoryToolDeclarations(context, tools.tools, { model });
-    if (declared.warning) {
-      logLiveExtraction(sessionId, "WARN", declared.warning);
-    }
-    context = declared.context;
-    prefixReuse = shortened
-      ? "shortened"
-      : declared.mode === "consolidated-system"
-        ? "consolidated"
-        : "tail-delta";
+    // The extraction instruction (policy, schemas, and batch protocol) is
+    // appended as an ordinary user message; no tool declarations are ever added,
+    // so the captured prefix is never rewritten.
+    prefixReuse = shortened ? "shortened" : "tail-delta";
   }
 
   // The physical request model is resolved before any request; persist it per

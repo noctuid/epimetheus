@@ -8,12 +8,11 @@
  * until `hindsight_finalize_turn` validates the complete graph; a natural stop
  * without finalization commits nothing.
  *
- * The domain handlers below are shared by the two in-attempt routes: the
- * extraction loop's direct tool-call dispatch and the codemode script bridge.
- * Both reach them only through this attempt's capability
- * ({@link executeMemoryOperation}); every other caller is denied before any
- * staged state is read. Read-only tools never mutate staged state, and no
- * mutation is accepted after finalization.
+ * The domain handlers below are the extraction loop's only route: a batch op
+ * reaches them through this attempt's dispatcher ({@link
+ * createLiveMemoryTools}), and every other caller is denied before any staged
+ * state is read. Read-only tools never mutate staged state, and no mutation is
+ * accepted after finalization.
  *
  * Ordinary memory fields, citations, and temporal expressions are validated by
  * the shared `validateMemory`; entity labels are validated only for new/edited
@@ -25,11 +24,6 @@ import { Type } from "typebox";
 import { type EntityLabelGroup, validateLabelNames } from "../extraction/labels";
 import { validateMemory } from "../extraction/records";
 import type { ExtractedMemory, SourceRef } from "../extraction/types";
-import {
-  isMemoryAttemptCapability,
-  issueMemoryAttemptCapability,
-  type MemoryAttemptCapability,
-} from "./memory-authority";
 import { formatLiveRef, liveRefKey, liveRefsEqual, orderLiveMemories } from "./memory-model";
 import type {
   LiveCommittedBlock,
@@ -69,7 +63,7 @@ export function renderLiveToolSchemaText(tools: readonly LiveToolSchemaInfo[]): 
     JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters })
   );
   return (
-    "Tool schemas (call these names exactly; argument keys must match exactly and " +
+    "Memory-op schemas (each batch op's arguments must match its schema exactly; " +
     "unexpected fields are rejected):\n\n" +
     "~~~json\n" +
     schemas.join("\n") +
@@ -120,8 +114,7 @@ export interface LiveMemorySummary {
 
 /**
  * One actually executed memory operation. Recorded by the domain itself, so the
- * audit reflects real work rather than script output or a sandbox's call list
- * (a `catch`ed script error leaves no trace there).
+ * audit reflects real work rather than model output.
  */
 export interface LiveMemoryOperationAudit {
   /** Execution order within the attempt, 1-based. */
@@ -136,14 +129,7 @@ export interface LiveMemoryOperationAudit {
   /** Whether this operation closed the turn. */
   finalized: boolean;
   /**
-   * Set when the codemode bridge refused the call before the domain ran. The
-   * rejection still counts against this response's failure barrier when the
-   * operation is mutating.
-   */
-  rejected?: "mutating" | "read-only";
-  /**
-   * Real refs/counts this operation returned, even when the caller ignored them
-   * (a scripted upsert followed by a throw). Absent for reads and failures.
+   * Real refs/counts this operation returned. Absent for reads and failures.
    */
   mutations?: LiveMemoryMutationAudit;
   error?: string;
@@ -167,26 +153,17 @@ export interface LiveMemoryMutationEvidence extends LiveMemoryMutationAudit {
   tool: string;
 }
 
-/** Dispatcher surface used by the live backend and the codemode bridge. */
+/** Dispatcher surface used by the live extraction loop. */
 export interface LiveMemoryToolsDispatcher {
   readonly tools: readonly LiveToolSchemaInfo[];
   readonly finalized: boolean;
-  /** This attempt's authorization; the only key the shared handlers accept. */
-  readonly capability: MemoryAttemptCapability;
   execute(name: string, args: unknown): LiveToolTextResult;
   /** Reset the response-scoped failure ledger when a provider response opens. */
   beginResponse(): void;
-  /** Poison the ledger for a call the domain never saw, e.g. an unknown name. */
-  noteResponseFailure(): void;
   /** Real operations executed so far, in order (bounded). */
   audit(): readonly LiveMemoryOperationAudit[];
-  /** Mutation evidence in its own bounded store, never evicted by read/rejection rows. */
+  /** Mutation evidence in its own bounded store, never evicted by read rows. */
   mutations(): readonly LiveMemoryMutationEvidence[];
-  /**
-   * Record a bridge-level rejection before the domain runs. A non-read-only
-   * rejection poisons the same response-scoped barrier as a domain failure.
-   */
-  reject(name: string, args: unknown, reason: string): void;
   /** Complete validated output; `undefined` until a successful finalize. */
   getResult(): LiveToolResult | undefined;
   snapshot(): LiveToolSnapshot;
@@ -449,19 +426,9 @@ const MUTATING_TOOLS = new Set([
  */
 const READ_ONLY_TOOLS = new Set(["hindsight_find_memories", "hindsight_read_memories"]);
 
-/** Whether a memory tool mutates staged state. */
-export function isMutatingLiveTool(name: string): boolean {
-  return MUTATING_TOOLS.has(name);
-}
-
-/** Whether a memory tool is read-only. */
-export function isReadOnlyLiveTool(name: string): boolean {
-  return READ_ONLY_TOOLS.has(name);
-}
-
 /** Audit entries retained per attempt; older entries are counted, not kept. */
 const MAX_AUDIT_ENTRIES = 128;
-/** Mutation evidence entries retained; read/rejection rows cannot evict them. */
+/** Mutation evidence entries retained; read rows cannot evict them. */
 const MAX_MUTATION_EVIDENCE_ENTRIES = 128;
 /** Refs kept per audit entry; the entry's `ref_count` keeps the real total. */
 const MAX_MUTATION_REFS_PER_ENTRY = 16;
@@ -787,13 +754,10 @@ interface LiveMemoryToolsState {
   changeOrder: string[];
   finalized: boolean;
   result: LiveToolResult | null;
-  /** This attempt's capability; the shared handlers accept nothing else. */
-  readonly capability: MemoryAttemptCapability;
   /**
    * Response-scoped failure ledger: set by a failed non-read-only operation in
-   * this provider response, cleared when the next response opens. Native calls
-   * and every script of one response share it; it never outlives the response,
-   * so a corrected retry is never permanently wedged.
+   * this provider response, cleared when the next response opens. It never
+   * outlives the response, so a corrected retry is never permanently wedged.
    */
   responseFailure: boolean;
   /** Real operations, in execution order, bounded to {@link MAX_AUDIT_ENTRIES}. */
@@ -1604,7 +1568,6 @@ function createState(options: CreateLiveMemoryToolsOptions): LiveMemoryToolsStat
     changeOrder: [],
     finalized: false,
     result: null,
-    capability: issueMemoryAttemptCapability(),
     responseFailure: false,
     audit: [],
     auditDropped: 0,
@@ -1617,28 +1580,23 @@ function createState(options: CreateLiveMemoryToolsOptions): LiveMemoryToolsStat
  * Build the live memory-tool dispatcher for one extraction operation.
  *
  * The returned object exposes the exact allowlisted schemas and a synchronous
- * `execute(name, args)` that rejects unknown/inherited/codemode tool names
- * without executing anything. Mutations stage atomically per call and are only
- * adopted by `hindsight_finalize_turn`.
+ * `execute(name, args)` that rejects unknown names without executing anything.
+ * Mutations stage atomically per call and are only adopted by
+ * `hindsight_finalize_turn`.
  */
 export function createLiveMemoryTools(
   options: CreateLiveMemoryToolsOptions
 ): LiveMemoryToolsDispatcher {
   const state = createState(options);
-  domains.set(state.capability, state);
 
   return {
     tools: liveMemoryToolSchemas(),
     get finalized() {
       return state.finalized;
     },
-    capability: state.capability,
-    execute: (name, args) => executeMemoryOperation(state.capability, name, args),
+    execute: (name, args) => runOperation(state, name, args),
     beginResponse: () => {
       state.responseFailure = false;
-    },
-    noteResponseFailure: () => {
-      state.responseFailure = true;
     },
     audit: () => state.audit.map((entry) => ({ ...entry })),
     mutations: () =>
@@ -1646,16 +1604,6 @@ export function createLiveMemoryTools(
         ...entry,
         refs: entry.refs.map((ref) => ({ ...ref })),
       })),
-    reject: (name, args, reason) => {
-      const rejected = isReadOnlyLiveTool(name) ? "read-only" : "mutating";
-      recordOperation(state, name, args, {
-        status: "error",
-        finalized: false,
-        rejected,
-        error: reason,
-      });
-      if (rejected === "mutating") state.responseFailure = true;
-    },
     getResult: () => (state.result === null ? undefined : state.result),
     snapshot: () => ({
       memories: activeInSourceOrder(state).map(cloneMemory),
@@ -1669,19 +1617,10 @@ export function createLiveMemoryTools(
 /* shared handlers                                                     */
 /* ------------------------------------------------------------------ */
 
-/** Attempt state by capability; the only map from authorization to memory. */
-const domains = new WeakMap<MemoryAttemptCapability, LiveMemoryToolsState>();
-
-/** Shown to any caller without this attempt's capability. */
-export const MEMORY_AUTHORITY_DENIED =
-  "this memory operation is not authorized: only the live-extraction attempt that owns " +
-  "the staged memory state can call it";
-
 type OperationOutcome = {
   status: "ok" | "error";
   error?: string;
   finalized: boolean;
-  rejected?: "mutating" | "read-only";
   mutations?: LiveMemoryMutationAudit;
 };
 
@@ -1716,8 +1655,7 @@ function auditRefs(value: unknown): LiveMemoryRef[] {
 
 /**
  * The real effect a mutating handler reported, or `undefined` for failures and
- * reads. Only the handler's own result details are read; script text never
- * contributes.
+ * reads. Only the handler's own result details are read.
  */
 function mutationAuditFor(
   name: string,
@@ -1759,7 +1697,6 @@ function recordOperation(
     arg_digest: digest,
     arg_summary: summary,
     finalized: outcome.finalized,
-    ...(outcome.rejected === undefined ? {} : { rejected: outcome.rejected }),
     ...(outcome.mutations === undefined ? {} : { mutations: outcome.mutations }),
     ...(outcome.error !== undefined
       ? {
@@ -1843,33 +1780,10 @@ function runOperation(
     ...(ok ? {} : { error: String(result.details.error ?? "operation failed") }),
   });
   if (!ok && !READ_ONLY_TOOLS.has(name)) {
-    // A mutation whose result the model cannot see (a later sibling call, a
-    // script that caught the error) must not be finalized over in this
-    // response; the next response clears the ledger.
+    // A mutation whose result the model cannot see (a later op in the same
+    // batch) must not be finalized over in this response; the next response
+    // clears the ledger.
     state.responseFailure = true;
   }
   return result;
-}
-
-/**
- * Run one memory operation under an attempt capability.
- *
- * The single entry point for both in-attempt routes: the direct dispatcher and
- * the codemode sandbox bridge. Without a live capability from this attempt the
- * call is denied before the state is touched, and nothing is executed or
- * recorded.
- */
-export function executeMemoryOperation(
-  capability: unknown,
-  name: string,
-  args: unknown
-): LiveToolTextResult {
-  if (!isMemoryAttemptCapability(capability)) {
-    return errorResult(typeof name === "string" ? name : String(name), MEMORY_AUTHORITY_DENIED);
-  }
-  const state = domains.get(capability);
-  if (state === undefined) {
-    return errorResult(typeof name === "string" ? name : String(name), MEMORY_AUTHORITY_DENIED);
-  }
-  return runOperation(state, name, args);
 }

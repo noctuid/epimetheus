@@ -51,7 +51,7 @@ export interface ExtractionUsageValue {
  */
 export interface ExtractionUsageWireDebug {
   /** How the request preserved the captured wire prefix. */
-  prefixReuse?: "replayed-body" | "tail-delta" | "consolidated" | "shortened";
+  prefixReuse?: "replayed-body" | "tail-delta" | "shortened";
   /** sha256 (hex) of the serialized item array (`messages`/`input`/`contents`). */
   messagesSha256?: string;
   /** UTF-8 byte length of the serialized outgoing body. */

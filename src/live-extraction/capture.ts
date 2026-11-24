@@ -43,7 +43,6 @@ import type { LiveRequestMetadata, SafeJsonRecord } from "./descriptor";
 import {
   applyForcedSystemPrompt,
   applyLiveProjection,
-  detectToolAdditionCapability,
   type LiveRequestProjection,
   normalizeLiveProjection,
   UNKNOWN_LIVE_PROJECTION,
@@ -572,7 +571,6 @@ export function createLiveCapture(pi: ExtensionAPI, options: LiveCaptureOptions 
       streamOptions.reasoning = reasoning;
     }
 
-    const capability = detectToolAdditionCapability(model);
     const persistedOptions = persistedStreamOptions(streamOptions);
     // The resolved controls travel separately so a cold restore can layer them
     // over the descriptor-carried settings; older readers ignore the extra key.
@@ -594,7 +592,6 @@ export function createLiveCapture(pi: ExtensionAPI, options: LiveCaptureOptions 
       tool_state: {
         declared: getDeclaredTools(messages).map((tool) => tool.name),
         hidden: [...projection.hiddenDeclarations],
-        additions: capability.anchoredAdditions ? "anchored" : "consolidated",
       },
       request_options: {
         ...(sessionId ? { session_id: sessionId } : {}),

@@ -17,7 +17,6 @@ import type {
   StopReason,
   TextContent,
   ToolCall,
-  ToolResultMessage,
   Usage,
 } from "@earendil-works/pi-ai";
 import {
@@ -41,7 +40,7 @@ import {
   createLiveMemoryTools,
   type LiveMemoryToolsDispatcher,
 } from "../../src/live-extraction/tools";
-import type { LiveSourceChunk } from "../../src/live-extraction/types";
+import type { LiveMemoryRef, LiveSourceChunk } from "../../src/live-extraction/types";
 import { setupTempAgentDir } from "../fixtures";
 
 setupTempAgentDir("live-extraction-backend");
@@ -93,10 +92,6 @@ function textBlock(text: string): TextContent {
   return { type: "text", text };
 }
 
-function isToolResult(message: Message): message is ToolResultMessage {
-  return message.role === "toolResult";
-}
-
 function toolCall(name: string, args: unknown, id: string): ToolCall {
   return { type: "toolCall", id, name, arguments: args as JsonObject };
 }
@@ -117,6 +112,28 @@ function assistantMessage(
   };
   if (options.errorMessage !== undefined) message.errorMessage = options.errorMessage;
   return message;
+}
+
+/** Serialize ops as the one JSON batch a response is expected to contain. */
+function batchText(ops: unknown[]): string {
+  return JSON.stringify({ ops });
+}
+
+/** A response whose text is exactly one batch (the primary carrier). */
+function batchMessage(ops: unknown[], stopReason: StopReason = "stop"): AssistantMessage {
+  return assistantMessage([textBlock(batchText(ops))], { stopReason });
+}
+
+function messageText(message: Message | undefined): string {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+}
+
+/** Text of the last user message the model saw, e.g. the host's batch feedback. */
+function lastUserText(context: Context | undefined): string {
+  const users = (context?.messages ?? []).filter((message) => message.role === "user");
+  return messageText(users[users.length - 1]);
 }
 
 function baseContext(): Context {
@@ -226,6 +243,30 @@ function memoryInput(overrides: Record<string, unknown> = {}): Record<string, un
   };
 }
 
+/** A dispatcher over one committed memory from a prior run, plus its ref. */
+function committedMemory(fact: { what: string; context: string }): {
+  dispatcher: LiveMemoryToolsDispatcher;
+  ref: LiveMemoryRef;
+} {
+  const seed = memoryTools();
+  seed.execute("hindsight_upsert_memories", { memories: [memoryInput(fact)] });
+  seed.execute("hindsight_finalize_turn", {});
+  const result = seed.getResult();
+  if (!result) throw new Error("expected a finalized seed memory");
+  const memory = result.memories[0];
+  if (!memory) throw new Error("expected a seeded memory record");
+  const dispatcher = createLiveMemoryTools({
+    priorMemories: result.memories,
+    sourceChunks: [currentChunk],
+    currentChunk,
+    committedBlocks: [
+      { block_id: "block-1", chunk_id: currentChunk.chunk_id, changes: result.changes },
+    ],
+    currentBankLabelGroups: [],
+  });
+  return { dispatcher, ref: memory.ref };
+}
+
 interface SpyTools {
   executed: string[];
   dispatcher: LiveMemoryToolsDispatcher;
@@ -242,16 +283,11 @@ function spyTools(inner: LiveMemoryToolsDispatcher): SpyTools {
       get finalized() {
         return inner.finalized;
       },
-      get capability() {
-        return inner.capability;
-      },
       execute(name, args) {
         executed.push(name);
         return inner.execute(name, args);
       },
       beginResponse: () => inner.beginResponse(),
-      noteResponseFailure: () => inner.noteResponseFailure(),
-      reject: (name, args, reason) => inner.reject(name, args, reason),
       audit: () => inner.audit(),
       mutations: () => inner.mutations(),
       getResult: () => inner.getResult(),
@@ -280,15 +316,10 @@ function loop(
 /* ------------------------------------------------------------------ */
 
 describe("bounded loop", () => {
-  it("runs multiple tool rounds and adopts only after finalize", async () => {
+  it("runs multiple batch rounds and adopts only after finalize", async () => {
     const { request, contexts } = scriptedRequest([
-      assistantMessage(
-        [toolCall("hindsight_upsert_memories", { memories: [memoryInput()] }, "c1")],
-        {
-          stopReason: "toolUse",
-        }
-      ),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c2")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "upsert", memories: [memoryInput()] }]),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result = await loop(request).run();
 
@@ -298,23 +329,14 @@ describe("bounded loop", () => {
     expect(result.result.memories.map((memory) => memory.what)).toEqual(["new memory"]);
 
     const secondContext = contexts[1];
-    const toolResults = (secondContext?.messages ?? []).filter(
-      (message) => message.role === "toolResult"
-    );
-    expect(toolResults.map((message) => message.toolCallId)).toEqual(["c1"]);
-    expect(toolResults.every((message) => message.isError)).toBe(false);
+    expect(secondContext?.messages.some((message) => message.role === "toolResult")).toBe(false);
+    expect(lastUserText(secondContext)).toContain("state: 1 staged · 0 removed · not finalized");
   });
 
-  it("does not dispatch mutations after finalization in the same batch", async () => {
+  it("does not execute ops after a finalize in the same batch", async () => {
     const spy = spyTools(memoryTools());
     const { request } = scriptedRequest([
-      assistantMessage(
-        [
-          toolCall("hindsight_finalize_turn", {}, "f1"),
-          toolCall("hindsight_upsert_memories", { memories: [memoryInput()] }, "c2"),
-        ],
-        { stopReason: "toolUse" }
-      ),
+      batchMessage([{ op: "finalize" }, { op: "upsert", memories: [memoryInput()] }]),
     ]);
     const result = await loop(request, { tools: spy.dispatcher }).run();
 
@@ -322,7 +344,7 @@ describe("bounded loop", () => {
     expect(result.result.memories).toHaveLength(0);
   });
 
-  it("rejects unavailable tools and invalid codemode calls before dispatch", async () => {
+  it("ignores stray tool calls and answers with a corrective reprompt", async () => {
     const spy = spyTools(memoryTools());
     const { request, contexts } = scriptedRequest([
       assistantMessage(
@@ -330,49 +352,51 @@ describe("bounded loop", () => {
           toolCall("bash", { command: "rm -rf /" }, "c1"),
           toolCall("read", { path: "secret" }, "c2"),
           toolCall("codemode", {}, "c3"),
-          toolCall("mcp__server__tool", {}, "c4"),
-          toolCall("hindsight_recall", {}, "c5"),
+          toolCall("hindsight_finalize_turn", {}, "c4"),
         ],
         { stopReason: "toolUse" }
       ),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c6")], {
-        stopReason: "toolUse",
-      }),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result = await loop(request, { tools: spy.dispatcher }).run();
 
+    // The calls stay in the transcript record but never reach the dispatcher
+    // and get no tool result; the model is told to reply with a batch.
     expect(spy.executed).toEqual(["hindsight_finalize_turn"]);
-    const secondContext = contexts[1];
-    const rejected = (secondContext?.messages ?? []).filter(
-      (message) => message.role === "toolResult"
-    );
-    expect(rejected).toHaveLength(5);
-    expect(rejected.every((message) => message.isError)).toBe(true);
+    expect(result.records[0]?.output.toolCalls.map((call) => call.name)).toEqual([
+      "bash",
+      "read",
+      "codemode",
+      "hindsight_finalize_turn",
+    ]);
+    expect(result.records[0]?.toolResults).toBeUndefined();
+    expect(result.records[0]?.batchOps).toBeUndefined();
+    expect(contexts[1]?.messages.some((message) => message.role === "toolResult")).toBe(false);
+    const reprompt = lastUserText(contexts[1]);
+    expect(reprompt).toContain("Finalize now.");
+    expect(reprompt).toContain("4 tool call(s) ignored");
+    expect(reprompt).toContain("tool calls cannot run in this request");
     expect(result.finalized).toBe(true);
   });
 
-  it("aborts after three total rounds without a usable memory-tool call", async () => {
+  it("aborts after three total rounds without a usable memory batch", async () => {
     const spy = spyTools(memoryTools());
     const { request } = scriptedRequest([
       assistantMessage([textBlock("thinking out loud")]),
       assistantMessage([toolCall("codemode", {}, "c1")], { stopReason: "toolUse" }),
       assistantMessage([textBlock("more prose")]),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c2")], {
-        stopReason: "toolUse",
-      }),
+      batchMessage([{ op: "finalize" }]),
     ]);
 
     const error = await captureError(loop(request, { tools: spy.dispatcher }).run());
-    expect(error.message).toMatch(/without a usable memory-tool call/);
+    expect(error.message).toMatch(/without a usable memory batch/);
     expect(spy.executed).toEqual([]);
   });
 
   it("keeps the captured prefix immutable and appends the suffix once", async () => {
     const original = baseContext();
     const snapshot = structuredClone(original);
-    const { request, contexts } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
-    ]);
+    const { request, contexts } = scriptedRequest([batchMessage([{ op: "finalize" }])]);
     await loop(request, { context: original }).run();
 
     expect(original).toEqual(snapshot);
@@ -404,9 +428,7 @@ describe("bounded loop", () => {
       timestamp: 2,
     });
     const snapshot = structuredClone(original);
-    const { request, contexts } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
-    ]);
+    const { request, contexts } = scriptedRequest([batchMessage([{ op: "finalize" }])]);
     await loop(request, { context: original }).run();
 
     expect(original).toEqual(snapshot);
@@ -426,7 +448,7 @@ describe("corrective reminders", () => {
   it("uses the corrective suffix after a natural stop", async () => {
     const { request, contexts } = scriptedRequest([
       assistantMessage([textBlock("thinking")], { stopReason: "stop" }),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result = await loop(request).run();
 
@@ -436,7 +458,7 @@ describe("corrective reminders", () => {
     expect(JSON.stringify(users[users.length - 1]?.content)).toContain("Finalize now.");
   });
 
-  it("fails after three rounds without a tool call", async () => {
+  it("fails after three rounds without a batch", async () => {
     const { request } = scriptedRequest([
       assistantMessage([textBlock("one")]),
       assistantMessage([textBlock("two")]),
@@ -449,9 +471,9 @@ describe("corrective reminders", () => {
 
   it("bounds the number of provider requests", async () => {
     const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_find_memories", {}, "c1")], { stopReason: "toolUse" }),
-      assistantMessage([toolCall("hindsight_find_memories", {}, "c2")], { stopReason: "toolUse" }),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c3")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "find", from_run: "last" }]),
+      batchMessage([{ op: "find", from_run: "last" }]),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const error = await captureError(loop(request, { maxRequests: 2 }).run());
     expect(error.kind).toBe("limit");
@@ -468,11 +490,7 @@ describe("corrective reminders", () => {
 describe("cancellation and guards", () => {
   it("reports a pause that arrives with the last request instead of the request limit", async () => {
     let paused = false;
-    const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_find_memories", { from_run: "last" }, "c1")], {
-        stopReason: "toolUse",
-      }),
-    ]);
+    const { request } = scriptedRequest([batchMessage([{ op: "find", from_run: "last" }])]);
     const error = await captureError(
       loop(
         (_model, context, options) => {
@@ -518,9 +536,7 @@ describe("cancellation and guards", () => {
     const controller = new AbortController();
     controller.abort();
     let called = false;
-    const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
-    ]);
+    const { request } = scriptedRequest([batchMessage([{ op: "finalize" }])]);
     const guarded: LiveRequestFunction = (model, context, options) => {
       called = true;
       return request(model, context, options);
@@ -544,9 +560,7 @@ describe("cancellation and guards", () => {
   });
 
   it("fails when the guard rejects before a request", async () => {
-    const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
-    ]);
+    const { request } = scriptedRequest([batchMessage([{ op: "finalize" }])]);
     const error = await captureError(
       loop(request, {
         guard: () => {
@@ -560,9 +574,7 @@ describe("cancellation and guards", () => {
 
   it("does not adopt a finalized result when the final guard fails", async () => {
     let calls = 0;
-    const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
-    ]);
+    const { request } = scriptedRequest([batchMessage([{ op: "finalize" }])]);
     const error = await captureError(
       loop(request, {
         guard: () => {
@@ -614,7 +626,7 @@ describe("cancellation and guards", () => {
 
   it("treats a successful all-zero response as known zero", async () => {
     const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], {
+      assistantMessage([textBlock(batchText([{ op: "finalize" }]))], {
         stopReason: "toolUse",
         usage: zeroUsage(),
       }),
@@ -655,10 +667,7 @@ describe("cancellation and guards", () => {
       calls += 1;
       if (calls === 1) throw Object.assign(new Error("503 Service Unavailable"), { status: 503 });
       return {
-        result: async () =>
-          assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], {
-            stopReason: "toolUse",
-          }),
+        result: async () => batchMessage([{ op: "finalize" }]),
       };
     };
     const result = await loop(request, { providerRetryBaseDelayMs: 0 }).run();
@@ -671,7 +680,7 @@ describe("cancellation and guards", () => {
     const { request } = scriptedRequest([
       assistantMessage([], { stopReason: "error", errorMessage: "503 service unavailable" }),
       assistantMessage([], { stopReason: "error", errorMessage: "503 service unavailable" }),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result = await loop(request, {
       providerRetryBaseDelayMs: 0,
@@ -679,7 +688,7 @@ describe("cancellation and guards", () => {
     }).run();
     expect(result.finalized).toBe(true);
     expect(result.requests).toBe(3);
-    expect(seen.map((record) => record.stopReason)).toEqual(["error", "error", "toolUse"]);
+    expect(seen.map((record) => record.stopReason)).toEqual(["error", "error", "stop"]);
   });
 
   it("does not retry a permanent provider error response", async () => {
@@ -704,13 +713,104 @@ describe("cancellation and guards", () => {
 
   it("reports each request through onRequest before adoption", async () => {
     const seen: LiveRequestRecord[] = [];
-    const { request } = scriptedRequest([
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "f1")], { stopReason: "toolUse" }),
-    ]);
+    const { request } = scriptedRequest([batchMessage([{ op: "finalize" }])]);
     const result = await loop(request, { onRequest: (record) => seen.push(record) }).run();
     expect(seen).toHaveLength(1);
     expect(seen[0]).toBe(result.records[0]);
-    expect(seen[0]?.output.toolCalls[0]?.name).toBe("hindsight_finalize_turn");
+    expect(seen[0]?.batchOps).toBe(1);
+  });
+
+  it("reports a batch-only round's requested operations when the observer fires", async () => {
+    const seen: Array<number | undefined> = [];
+    const { request } = scriptedRequest([
+      batchMessage([
+        { op: "upsert", memories: [memoryInput({ what: "first" })] },
+        { op: "upsert", memories: [memoryInput({ what: "second" })] },
+      ]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request, {
+      onRequest: (record) => seen.push(record.batchOps),
+    }).run();
+
+    // The requested count is on the record before the observer fires, so a
+    // batch-only round is never reported as zero work.
+    expect(seen).toEqual([2, 1]);
+    expect(result.finalized).toBe(true);
+    expect(result.records[0]?.toolResults).toHaveLength(2);
+  });
+
+  it("counts an emitted native call as zero memory operations", async () => {
+    const seen: LiveRequestRecord[] = [];
+    const { request } = scriptedRequest([
+      assistantMessage([toolCall("hindsight_finalize_turn", {}, "batch-native-valid")], {
+        stopReason: "toolUse",
+      }),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request, { onRequest: (record) => seen.push(record) }).run();
+
+    // The call is captured for the transcript but never executed or counted;
+    // it is not a batch and produces no result row.
+    expect(seen.map((record) => record.batchOps ?? 0)).toEqual([0, 1]);
+    expect(result.records[0]?.output.toolCalls.map((call) => call.id)).toEqual([
+      "batch-native-valid",
+    ]);
+    expect(result.records[0]?.toolResults).toBeUndefined();
+    expect(result.records[1]?.toolResults?.[0]?.tool_call_id).toBe("batch-2.0");
+    expect(result.finalized).toBe(true);
+  });
+
+  it("counts a batch op a later finalize suppresses as requested", async () => {
+    const seen: LiveRequestRecord[] = [];
+    const { request } = scriptedRequest([
+      batchMessage([{ op: "finalize" }, { op: "upsert", memories: [memoryInput()] }]),
+    ]);
+    const result = await loop(request, { onRequest: (record) => seen.push(record) }).run();
+
+    // Both ops were requested; only the finalize executed and left a row.
+    expect(seen[0]?.batchOps).toBe(2);
+    expect(result.records[0]?.toolResults?.map((row) => row.tool_call_id)).toEqual(["batch-1.0"]);
+  });
+
+  it("requests no batch operations from a parse-rejected round", async () => {
+    const seen: LiveRequestRecord[] = [];
+    const { request } = scriptedRequest([
+      assistantMessage([textBlock("just prose")]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request, { onRequest: (record) => seen.push(record) }).run();
+
+    expect(seen.map((record) => record.batchOps ?? 0)).toEqual([0, 1]);
+    expect(result.finalized).toBe(true);
+  });
+
+  it("reports a failed request to the observer exactly once", async () => {
+    const seen: LiveRequestRecord[] = [];
+    const request: LiveRequestFunction = () => ({
+      result: async () => {
+        throw new Error("connection reset");
+      },
+    });
+    const error = await captureError(
+      loop(request, { maxProviderRetries: 0, onRequest: (record) => seen.push(record) }).run()
+    );
+
+    expect(error.kind).toBe("provider");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.errorMessage).toContain("connection reset");
+  });
+
+  it("reports an aborted response to the observer exactly once", async () => {
+    const seen: LiveRequestRecord[] = [];
+    const { request } = scriptedRequest([assistantMessage([], { stopReason: "aborted" })]);
+    const error = await captureError(
+      loop(request, { onRequest: (record) => seen.push(record) }).run()
+    );
+
+    expect(error.kind).toBe("aborted");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.stopReason).toBe("aborted");
   });
 });
 
@@ -718,39 +818,18 @@ describe("cancellation and guards", () => {
 /* staged-state safety                                                 */
 /* ------------------------------------------------------------------ */
 
-describe("invalid tool arguments", () => {
-  it("returns an actionable tool error without mutating accepted state", async () => {
+describe("invalid batch arguments", () => {
+  it("returns an actionable error without mutating accepted state", async () => {
     const { request, contexts } = scriptedRequest([
-      assistantMessage(
-        [
-          toolCall(
-            "hindsight_upsert_memories",
-            { memories: [memoryInput({ what: "kept" })] },
-            "c1"
-          ),
-        ],
-        { stopReason: "toolUse" }
-      ),
-      assistantMessage(
-        [
-          toolCall(
-            "hindsight_upsert_memories",
-            { memories: [memoryInput({ what: "bad", entities: [""] })] },
-            "c2"
-          ),
-        ],
-        { stopReason: "toolUse" }
-      ),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c3")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "upsert", memories: [memoryInput({ what: "kept" })] }]),
+      batchMessage([{ op: "upsert", memories: [memoryInput({ what: "bad", entities: [""] })] }]),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result = await loop(request).run();
 
-    const thirdContext = contexts[2];
-    const rejected = (thirdContext?.messages ?? [])
-      .filter(isToolResult)
-      .find((message) => message.toolCallId === "c2");
-    expect(rejected?.isError).toBe(true);
-    expect(JSON.stringify(rejected?.content)).toContain("Error");
+    const feedback = lastUserText(contexts[2]);
+    expect(feedback).toContain("hindsight_upsert_memories error");
+    expect(feedback).toContain("Error");
     expect(result.result.memories.map((memory) => memory.what)).toEqual(["kept"]);
   });
 });
@@ -832,13 +911,8 @@ describe("measureLiveCacheReuse", () => {
 describe("successful result", () => {
   it("returns request count, records, and validated changes", async () => {
     const { request } = scriptedRequest([
-      assistantMessage(
-        [toolCall("hindsight_upsert_memories", { memories: [memoryInput()] }, "c1")],
-        {
-          stopReason: "toolUse",
-        }
-      ),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c2")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "upsert", memories: [memoryInput()] }]),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result: LiveLoopResult = await loop(request).run();
     expect(result.requests).toBe(2);
@@ -852,42 +926,29 @@ describe("successful result", () => {
 /* real SDK loop integration (faux provider only)                      */
 /* ------------------------------------------------------------------ */
 
-describe("batched tool calls in one response", () => {
-  it("executes upsert and finalize from a single request, in order", async () => {
+describe("memory-op batches in one response", () => {
+  it("executes an upsert and finalize batch in order from one request", async () => {
     const { request } = scriptedRequest([
-      assistantMessage(
-        [
-          toolCall("hindsight_upsert_memories", { memories: [memoryInput()] }, "c1"),
-          toolCall("hindsight_finalize_turn", {}, "c2"),
-        ],
-        { stopReason: "toolUse" }
-      ),
+      batchMessage([{ op: "upsert", memories: [memoryInput()] }, { op: "finalize" }]),
     ]);
     const result: LiveLoopResult = await loop(request).run();
-    // One provider request carried both calls; the count line reports both.
     expect(result.requests).toBe(1);
     expect(result.records).toHaveLength(1);
-    expect(result.records[0]?.output.toolCalls.map((call) => call.name)).toEqual([
+    expect(result.records[0]?.batchOps).toBe(2);
+    expect(result.records[0]?.toolResults?.map((entry) => entry.name)).toEqual([
       "hindsight_upsert_memories",
       "hindsight_finalize_turn",
     ]);
     expect(result.result.changes.created).toHaveLength(1);
   });
 
-  it("refuses a batched finalize after a failed sibling call", async () => {
+  it("refuses a batch finalize after a failed sibling op", async () => {
     const { request } = scriptedRequest([
-      assistantMessage(
-        [
-          toolCall(
-            "hindsight_upsert_memories",
-            { memories: [memoryInput()], finalize: "yes" },
-            "c1"
-          ),
-          toolCall("hindsight_finalize_turn", {}, "c2"),
-        ],
-        { stopReason: "toolUse" }
-      ),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c3")], { stopReason: "toolUse" }),
+      batchMessage([
+        { op: "upsert", memories: [memoryInput()], finalize: "yes" },
+        { op: "finalize" },
+      ]),
+      batchMessage([{ op: "finalize" }]),
     ]);
     const result: LiveLoopResult = await loop(request).run();
     // The blind finalize is refused: the model cannot see its failed sibling
@@ -897,29 +958,13 @@ describe("batched tool calls in one response", () => {
     expect(result.result.changes.created).toHaveLength(0);
   });
 
-  it("refuses a batched upsert(finalize) after a failed sibling call", async () => {
+  it("refuses a batch upsert(finalize) after a failed sibling op", async () => {
     const { request } = scriptedRequest([
-      assistantMessage(
-        [
-          toolCall("hindsight_upsert_memories", { memories: "oops" }, "c1"),
-          toolCall(
-            "hindsight_upsert_memories",
-            { memories: [memoryInput()], finalize: true },
-            "c2"
-          ),
-        ],
-        { stopReason: "toolUse" }
-      ),
-      assistantMessage(
-        [
-          toolCall(
-            "hindsight_upsert_memories",
-            { memories: [memoryInput()], finalize: true },
-            "c3"
-          ),
-        ],
-        { stopReason: "toolUse" }
-      ),
+      batchMessage([
+        { op: "upsert", memories: "oops" },
+        { op: "upsert", memories: [memoryInput()], finalize: true },
+      ]),
+      batchMessage([{ op: "upsert", memories: [memoryInput()], finalize: true }]),
     ]);
     const result: LiveLoopResult = await loop(request).run();
     expect(result.requests).toBe(2);
@@ -927,32 +972,310 @@ describe("batched tool calls in one response", () => {
     expect(result.result.changes.created).toHaveLength(1);
   });
 
-  it("refuses a batched finalize after a failed unknown (e.g. misspelled) call", async () => {
-    const { request } = scriptedRequest([
+  it("does not let a stray unknown call poison a batch", async () => {
+    const spy = spyTools(memoryTools());
+    const { request, contexts } = scriptedRequest([
       assistantMessage(
         [
+          textBlock(batchText([{ op: "upsert", memories: [memoryInput()] }])),
           toolCall("hindsight_upsert_memory", { memories: [memoryInput()] }, "c1"),
-          toolCall("hindsight_finalize_turn", {}, "c2"),
         ],
         { stopReason: "toolUse" }
       ),
-      assistantMessage([toolCall("hindsight_finalize_turn", {}, "c3")], { stopReason: "toolUse" }),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result: LiveLoopResult = await loop(request, { tools: spy.dispatcher }).run();
+
+    // The misspelled call never reaches the dispatcher, so the later batch
+    // finalize is not blocked by it.
+    expect(spy.executed).toEqual(["hindsight_upsert_memories", "hindsight_finalize_turn"]);
+    expect(result.result.memories.map((memory) => memory.what)).toEqual(["new memory"]);
+    expect(result.records[0]?.toolResults?.map((entry) => entry.name)).toEqual([
+      "hindsight_upsert_memories",
+    ]);
+    expect(lastUserText(contexts[1])).toContain("1 tool call(s) ignored");
+  });
+});
+
+describe("text batch carrier", () => {
+  it("finalizes on a batch ending in finalize", async () => {
+    const { request } = scriptedRequest([
+      batchMessage([{ op: "upsert", memories: [memoryInput()] }, { op: "finalize" }]),
     ]);
     const result: LiveLoopResult = await loop(request).run();
-    // An unknown name may have been meant as a mutation, so it poisons the
-    // sibling finalize just like a known mutating failure.
+
+    expect(result.requests).toBe(1);
+    expect(result.finalized).toBe(true);
+    expect(result.result.memories.map((memory) => memory.what)).toEqual(["new memory"]);
+    const toolResults = result.records[0]?.toolResults ?? [];
+    expect(toolResults.map((entry) => entry.tool_call_id)).toEqual(["batch-1.0", "batch-1.1"]);
+    expect(toolResults.map((entry) => entry.name)).toEqual([
+      "hindsight_upsert_memories",
+      "hindsight_finalize_turn",
+    ]);
+    expect(toolResults.every((entry) => entry.ok)).toBe(true);
+  });
+
+  it("answers each batch with outcomes and state, then finalizes the next", async () => {
+    const { request, contexts } = scriptedRequest([
+      batchMessage([
+        { op: "upsert", memories: [memoryInput({ what: "first" })] },
+        { op: "find", from_run: "last" },
+      ]),
+      batchMessage([
+        { op: "upsert", memories: [memoryInput({ what: "second" })] },
+        { op: "finalize" },
+      ]),
+    ]);
+    const result = await loop(request).run();
+
+    expect(result.requests).toBe(2);
+    expect(result.result.memories.map((memory) => memory.what)).toEqual(["first", "second"]);
+
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain("accepted: 2 ops.");
+    expect(feedback).toContain("1. hindsight_upsert_memories ok:");
+    expect(feedback).toContain("sha256:current#1");
+    expect(feedback).toContain("2. hindsight_find_memories ok:");
+    expect(feedback).toContain("Found 0 matching active memory record(s)");
+    expect(feedback).toContain("state: 1 staged · 0 removed · not finalized");
+  });
+
+  it("answers a prose-wrapped batch with the rejection and current state", async () => {
+    const { request, contexts } = scriptedRequest([
+      assistantMessage([textBlock('Here is the batch: {"ops": [{"op": "finalize"}]}')]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request).run();
+
+    expect(result.requests).toBe(2);
+    expect(result.finalized).toBe(true);
+    const reprompt = lastUserText(contexts[1]);
+    // The corrective reprompt still teaches the protocol...
+    expect(reprompt).toContain("Finalize now.");
+    // ...but the diagnosis uses the same rejection shape as a batch rejection.
+    expect(reprompt).toContain("rejected: nothing was executed.");
+    expect(reprompt).toContain("exactly one JSON batch");
+    expect(reprompt).toContain("state: 0 staged · 0 removed · not finalized");
+  });
+
+  it("rejects a whole batch and says so when a valid op rides with unknown ops", async () => {
+    const { request, contexts } = scriptedRequest([
+      batchMessage([
+        { op: "upsert", memories: [memoryInput()] },
+        { op: "upsertt" },
+        { op: "bad-name" },
+      ]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request).run();
+
+    // Whole-batch parsing discards the valid-looking upsert.
+    expect(result.result.memories).toHaveLength(0);
+    expect(result.records[0]?.toolResults).toBeUndefined();
+
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain("rejected: nothing was executed.");
+    expect(feedback).toContain('unknown op "upsertt"');
+    expect(feedback).toContain('unknown op "bad-name"');
+    expect(feedback).toContain("state: 0 staged · 0 removed · not finalized");
+  });
+
+  it("reprompts on a native-only response without executing the calls", async () => {
+    const spy = spyTools(memoryTools());
+    const { request, contexts } = scriptedRequest([
+      assistantMessage([toolCall("hindsight_find_memories", { from_run: "last" }, "c1")], {
+        stopReason: "toolUse",
+      }),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request, { tools: spy.dispatcher }).run();
+
+    expect(result.finalized).toBe(true);
+    expect(spy.executed).toEqual(["hindsight_finalize_turn"]);
+    const messages = contexts[1]?.messages ?? [];
+    expect(messages.filter((message) => message.role === "toolResult")).toHaveLength(0);
+    const reprompt = lastUserText(contexts[1]);
+    expect(reprompt).toContain("1 tool call(s) ignored");
+    expect(reprompt).toContain("tool calls cannot run in this request");
+  });
+
+  it("reports a failed op and still executes and reports the later ops", async () => {
+    const { request, contexts } = scriptedRequest([
+      batchMessage([
+        { op: "upsert", memories: "oops" },
+        { op: "upsert", memories: [memoryInput({ what: "kept" })] },
+      ]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request).run();
+
+    expect(result.result.memories.map((memory) => memory.what)).toEqual(["kept"]);
+    expect(result.records[0]?.toolResults?.map((entry) => entry.ok)).toEqual([false, true]);
+
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain("1 of 2 ops applied.");
+    expect(feedback).toContain("1. hindsight_upsert_memories error:");
+    expect(feedback).toContain("2. hindsight_upsert_memories ok:");
+    expect(feedback).toContain("state: 1 staged · 0 removed · not finalized");
+  });
+
+  it("blocks a finalize in the same batch as a failed mutation", async () => {
+    const { request, contexts } = scriptedRequest([
+      batchMessage([{ op: "upsert", memories: "oops" }, { op: "finalize" }]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request).run();
+
+    // The model cannot see its failed sibling op, so the domain refuses the
+    // blind finalize; the turn closes only on a later response.
     expect(result.requests).toBe(2);
     expect(result.records[0]?.toolResults?.map((entry) => entry.ok)).toEqual([false, false]);
     expect(result.result.memories).toHaveLength(0);
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain("cannot finalize in this response");
+    expect(feedback).toContain("state: 0 staged · 0 removed · not finalized");
+  });
+
+  it("ignores stray tool calls that arrive with a batch and says so", async () => {
+    const spy = spyTools(memoryTools());
+    const { request, contexts } = scriptedRequest([
+      assistantMessage(
+        [
+          textBlock(batchText([{ op: "upsert", memories: [memoryInput()] }])),
+          toolCall("hindsight_find_memories", { from_run: "last" }, "c1"),
+        ],
+        { stopReason: "toolUse" }
+      ),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request, { tools: spy.dispatcher }).run();
+
+    expect(result.finalized).toBe(true);
+    expect(spy.executed).toEqual(["hindsight_upsert_memories", "hindsight_finalize_turn"]);
+    expect(result.records[0]?.toolResults?.map((entry) => entry.tool_call_id)).toEqual([
+      "batch-1.0",
+    ]);
+
+    const messages = contexts[1]?.messages ?? [];
+    expect(messages.some((message) => message.role === "toolResult")).toBe(false);
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain("1 tool call(s) ignored");
+    expect(feedback).toContain("state: 1 staged · 0 removed · not finalized");
+  });
+
+  it("fails the run after bounded rounds with no batch", async () => {
+    const { request } = scriptedRequest([
+      assistantMessage([textBlock("just prose")]),
+      assistantMessage([toolCall("bash", { command: "ls" }, "c1")], { stopReason: "toolUse" }),
+      assistantMessage([textBlock("more prose")]),
+    ]);
+    const error = await captureError(loop(request).run());
+
+    expect(error.kind).toBe("protocol");
+    expect(error.message).toContain("without a usable memory batch");
+    expect(error.records).toHaveLength(3);
+  });
+
+  it("carries the found records' text and refs into the next response", async () => {
+    const fact = {
+      what: "The release codename is cobalt-731.",
+      context: "project context",
+    };
+    const { dispatcher, ref } = committedMemory(fact);
+    const { request, contexts } = scriptedRequest([
+      batchMessage([{ op: "find", from_run: "last" }]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    const result = await loop(request, { tools: dispatcher }).run();
+
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain(fact.what);
+    expect(feedback).toContain(`${ref.chunk_id}#${ref.memory_id}`);
+    // The record row keeps the dispatcher's own text, not a summary of it.
+    const content = result.records[0]?.toolResults?.[0]?.content;
+    expect(JSON.stringify(content)).toContain(fact.what);
+  });
+
+  it("carries the read records' fields into the next response", async () => {
+    const fact = {
+      what: "The release codename is cobalt-731.",
+      context: "project context",
+    };
+    const { dispatcher, ref } = committedMemory(fact);
+    const { request, contexts } = scriptedRequest([
+      batchMessage([{ op: "read", refs: [ref] }]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+    await loop(request, { tools: dispatcher }).run();
+
+    const feedback = lastUserText(contexts[1]);
+    expect(feedback).toContain(fact.what);
+    expect(feedback).toContain(fact.context);
+  });
+
+  it("executes nothing when a prototype op rides along with a finalizing op", async () => {
+    for (const name of ["constructor", "toString", "__proto__", "valueOf"]) {
+      const spy = spyTools(memoryTools());
+      const { request, contexts } = scriptedRequest([
+        batchMessage([{ op: "upsert", memories: [memoryInput()], finalize: true }, { op: name }]),
+        batchMessage([{ op: "finalize" }]),
+      ]);
+      const result = await loop(request, { tools: spy.dispatcher }).run();
+
+      // The rejected batch ran nothing; only the next response's finalize did.
+      expect(result.records[0]?.toolResults).toBeUndefined();
+      expect(spy.executed).toEqual(["hindsight_finalize_turn"]);
+      expect(result.result.memories).toHaveLength(0);
+      expect(lastUserText(contexts[1])).toContain(`unknown op "${name}"`);
+    }
+  });
+
+  it("ignores a tool call that follows a finalizing batch op", async () => {
+    const spy = spyTools(memoryTools());
+    const { request } = scriptedRequest([
+      assistantMessage(
+        [
+          textBlock(batchText([{ op: "finalize" }])),
+          toolCall("hindsight_find_memories", { from_run: "last" }, "c1"),
+        ],
+        { stopReason: "toolUse" }
+      ),
+    ]);
+    const result = await loop(request, { tools: spy.dispatcher }).run();
+
+    expect(spy.executed).toEqual(["hindsight_finalize_turn"]);
+    expect(result.records[0]?.toolResults?.map((entry) => entry.name)).toEqual([
+      "hindsight_finalize_turn",
+    ]);
+    expect(result.records[0]?.output.toolCalls.map((call) => call.id)).toEqual(["c1"]);
+  });
+
+  it("ignores a stray codemode call like any other tool call", async () => {
+    const spy = spyTools(memoryTools());
+    const { request } = scriptedRequest([
+      assistantMessage(
+        [
+          textBlock(batchText([{ op: "finalize" }])),
+          toolCall("codemode", { code: 'text("AFTER_TERMINAL_SENTINEL");' }, "later-code"),
+        ],
+        { stopReason: "toolUse" }
+      ),
+    ]);
+    const result = await loop(request, { tools: spy.dispatcher }).run();
+
+    // codemode has no special route: it is a stray call that never runs.
+    expect(spy.executed).toEqual(["hindsight_finalize_turn"]);
+    expect(result.records[0]?.toolResults?.map((entry) => entry.name)).toEqual([
+      "hindsight_finalize_turn",
+    ]);
   });
 });
 
 describe("request timing", () => {
   it("records ttft and the decode window from the stream event surface", async () => {
     let t = 0;
-    const response = assistantMessage([toolCall("hindsight_finalize_turn", {}, "c1")], {
-      stopReason: "toolUse",
-    });
+    const response = batchMessage([{ op: "finalize" }], "toolUse");
     const request: LiveRequestFunction = () => ({
       result: async () => response,
       async *[Symbol.asyncIterator]() {
@@ -1004,20 +1327,15 @@ describe("real SDK loop integration", () => {
     return { faux, runtime, model };
   }
 
-  function fauxMemoryArgs(memories: Record<string, unknown>[]): JsonObject {
-    return { memories } as unknown as JsonObject;
+  function fauxBatchMessage(ops: unknown[]): AssistantMessage {
+    return fauxAssistantMessage([textBlock(batchText(ops))]);
   }
 
   it("drives multiple rounds through the real stream and finalizes", async () => {
     const { faux, runtime, model } = await createFauxRuntime();
     faux.setResponses([
-      fauxAssistantMessage(
-        [fauxToolCall("hindsight_upsert_memories", fauxMemoryArgs([memoryInput()]))],
-        { stopReason: "toolUse" }
-      ),
-      fauxAssistantMessage([fauxToolCall("hindsight_finalize_turn", {})], {
-        stopReason: "toolUse",
-      }),
+      fauxBatchMessage([{ op: "upsert", memories: [memoryInput()] }]),
+      fauxBatchMessage([{ op: "finalize" }]),
     ]);
     const result = await runLiveExtraction({
       context: baseContext(),
@@ -1031,7 +1349,7 @@ describe("real SDK loop integration", () => {
     expect(result.records.every((record) => record.usageReported)).toBe(true);
   });
 
-  it("gates unavailable tools and invalid codemode calls before dispatch through the real stream", async () => {
+  it("ignores stray tool calls before dispatch through the real stream", async () => {
     const { faux, runtime, model } = await createFauxRuntime();
     faux.setResponses([
       fauxAssistantMessage(
@@ -1042,9 +1360,7 @@ describe("real SDK loop integration", () => {
         ],
         { stopReason: "toolUse" }
       ),
-      fauxAssistantMessage([fauxToolCall("hindsight_finalize_turn", {})], {
-        stopReason: "toolUse",
-      }),
+      fauxBatchMessage([{ op: "finalize" }]),
     ]);
     const spy = spyTools(memoryTools());
     const result = await runLiveExtraction({
@@ -1060,11 +1376,7 @@ describe("real SDK loop integration", () => {
 
   it("preserves the provided context and appends the suffix once", async () => {
     const { faux, runtime, model } = await createFauxRuntime();
-    faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("hindsight_finalize_turn", {})], {
-        stopReason: "toolUse",
-      }),
-    ]);
+    faux.setResponses([fauxBatchMessage([{ op: "finalize" }])]);
     const original = baseContext();
     const snapshot = structuredClone(original);
     const contexts: Context[] = [];
@@ -1106,11 +1418,7 @@ describe("real SDK loop integration", () => {
 
   it("rechecks the guard before adopting a finalized result", async () => {
     const { faux, runtime, model } = await createFauxRuntime();
-    faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("hindsight_finalize_turn", {})], {
-        stopReason: "toolUse",
-      }),
-    ]);
+    faux.setResponses([fauxBatchMessage([{ op: "finalize" }])]);
     let calls = 0;
     const error = await captureError(
       runLiveExtraction({

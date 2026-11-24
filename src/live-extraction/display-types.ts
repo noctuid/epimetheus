@@ -79,10 +79,10 @@ export interface LiveExtractionMetrics {
   cacheComparison?: LiveExtractionCacheComparison;
   /**
    * How the request preserved the foreground wire prefix: an exact captured
-   * body replay, a tail system-delta, a consolidated (non-wire-identical)
-   * prefix, or a deliberately shortened retry.
+   * body replay, a reconstructed context with the instruction appended as a
+   * text tail, or a deliberately shortened retry.
    */
-  prefixReuse?: "replayed-body" | "tail-delta" | "consolidated" | "shortened";
+  prefixReuse?: "replayed-body" | "tail-delta" | "shortened";
   /** Estimated tokens of the generated memory text, distinct from billed usage. */
   estimatedMemoryTokens?: number;
   /** Model context window, when known; sizes the peak-context percentage. */
@@ -196,7 +196,7 @@ export function isLiveExtractionStatus(value: unknown): value is LiveExtractionS
 
 const PREFIX_REUSE: ReadonlySet<string> = new Set<
   NonNullable<LiveExtractionMetrics["prefixReuse"]>
->(["replayed-body", "tail-delta", "consolidated", "shortened"]);
+>(["replayed-body", "tail-delta", "shortened"]);
 
 function isPrefixReuse(value: unknown): value is NonNullable<LiveExtractionMetrics["prefixReuse"]> {
   return typeof value === "string" && PREFIX_REUSE.has(value);

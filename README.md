@@ -118,7 +118,7 @@ Additionally:
 
 # Experimental Live Extraction
 
-Disclaimer: This method is experimental and not recommended unless you know exactly what you're doing. It is very tied to my personal setup: cache hits may not work for providers other NeuralWatt that require some sort of correlation ID. It also uses a lot of hacks related to getting cache hits and working around me not being able to use `additional_tools` (e.g. the `codemode` related code).
+Disclaimer: This method is experimental and not recommended unless you know exactly what you're doing. It is very tied to my personal setup: cache hits may not work for providers other NeuralWatt that require some sort of correlation ID. It also uses a lot of hacks related to getting cache hits and working around me not being able to use `additional_tools` (e.g. the JSON memory-batch extraction carrier).
 
 Most memory systems still extract inaccurate or incomplete memories: facts may be misattributed, duplicated, stripped of necessary source context, or mistaken for claims about the user when they came from fiction, satire, quotations, or external material.
 

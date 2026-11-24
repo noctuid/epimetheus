@@ -12,7 +12,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import { fauxAssistantMessage, fauxToolCall, type JsonObject } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { CustomEntry, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
 import * as realConfig from "../../src/config";
@@ -103,10 +103,6 @@ function memoryInput(): Record<string, unknown> {
   };
 }
 
-function fauxMemoryArgs(memories: Record<string, unknown>[]): JsonObject {
-  return { memories } as unknown as JsonObject;
-}
-
 interface LiveComponent {
   readonly entry?: { readonly customType?: string; readonly data?: { block_id?: string } };
 }
@@ -193,14 +189,11 @@ describe("live-extraction automatic repaint", () => {
           () =>
             gate.then(() =>
               fauxAssistantMessage(
-                [fauxToolCall("hindsight_upsert_memories", fauxMemoryArgs([memoryInput()]))],
-                { stopReason: "toolUse" }
+                JSON.stringify({ ops: [{ op: "upsert", memories: [memoryInput()] }] })
               )
             ),
           fauxAssistantMessage("SECOND-MAIN-REPLY"),
-          fauxAssistantMessage([fauxToolCall("hindsight_finalize_turn", {})], {
-            stopReason: "toolUse",
-          }),
+          fauxAssistantMessage(JSON.stringify({ ops: [{ op: "finalize" }] })),
         ]);
 
         // First foreground prompt resolves while the auxiliary request is blocked.

@@ -132,39 +132,34 @@ function assistant(
 }
 
 function finalizeResponse(): AssistantMessage {
-  return assistant(
-    [{ type: "toolCall", id: "f1", name: "hindsight_finalize_turn", arguments: {} }],
-    {
-      stopReason: "toolUse",
-    }
-  );
+  return assistant([{ type: "text", text: JSON.stringify({ ops: [{ op: "finalize" }] }) }]);
 }
 
 function upsertResponse(): AssistantMessage {
-  return assistant(
-    [
-      {
-        type: "toolCall",
-        id: "c1",
-        name: "hindsight_upsert_memories",
-        arguments: {
-          memories: [
-            {
-              text: "new memory",
-              fact_type: "experience",
-              context: "current context",
-              source_refs: [{ content_index: 0 }],
-              start: null,
-              end: null,
-              entities: [],
-              causal_relations: [],
-            },
-          ],
-        },
-      },
-    ],
-    { stopReason: "toolUse" }
-  );
+  return assistant([
+    {
+      type: "text",
+      text: JSON.stringify({
+        ops: [
+          {
+            op: "upsert",
+            memories: [
+              {
+                what: "new memory",
+                fact_type: "experience",
+                context: "current context",
+                source_refs: [{ content_index: 0 }],
+                start: null,
+                end: null,
+                entities: [],
+                causal_relations: [],
+              },
+            ],
+          },
+        ],
+      }),
+    },
+  ]);
 }
 
 function errorResponse(): AssistantMessage {
@@ -448,7 +443,7 @@ function messagesOf(merged: Record<string, unknown> | undefined): Array<Record<s
 }
 
 describe("prepared-body pipeline replay", () => {
-  it("replays the exact captured body with the final assistant and policy delta", async () => {
+  it("replays the exact captured body with the final assistant and instruction tail", async () => {
     const { calls, provider } = makeProvider([finalizeResponse()]);
     const harness = makeHarness(provider);
     const frozen = frozenCapture(harness, provider, preparedSnapshot(harness));
@@ -470,15 +465,12 @@ describe("prepared-body pipeline replay", () => {
     expect(merged[1]).toEqual({ role: "user", content: "PREPARED-USER" });
     expect(merged[2]?.role).toBe("assistant");
     expect(merged[2]?.content).toEqual([{ type: "text", text: "FINAL-ASSISTANT" }]);
-    expect(merged[3]?.role).toBe("system");
-    const declaredNames = (merged[3]?.toolsAdded as Array<{ name: string }>).map(
-      (tool) => tool.name
-    );
-    expect(declaredNames).toContain("hindsight_finalize_turn");
-    expect(merged[4]?.role).toBe("user");
+    // The tail is the extraction instruction (policy, batch protocol, schemas).
+    expect(merged[3]?.role).toBe("user");
+    expect(merged[3]?.toolsAdded).toBeUndefined();
     // Captured generation control is dropped; the original logical cache id is
     // replayed instead of the current context id.
-    expect(merged).toHaveLength(5);
+    expect(merged).toHaveLength(4);
     expect(calls[0]?.merged?.tool_choice).toBeUndefined();
     expect(calls[0]?.options.sessionId).toBe("logical-cache");
     // The SDK-serialized tail is minimal: the eligible evidence is present only
@@ -490,6 +482,9 @@ describe("prepared-body pipeline replay", () => {
     const suffix = JSON.stringify(calls[0]?.context.messages.at(-1));
     expect(suffix).toContain("Source map for the current run:");
     expect(suffix).toContain("Hello world");
+    // The policy and the exact schemas travel as text, not declarations.
+    expect(suffix).toContain("Reply with ordinary text containing exactly one JSON batch");
+    expect(suffix).toContain("hindsight_finalize_turn");
   });
 
   it("persists per-request usage with the physical model and embeds it in review.md", async () => {
@@ -555,7 +550,7 @@ describe("prepared-body pipeline replay", () => {
     expect(review).toContain("## Extraction usage");
   });
 
-  it("keeps every tool round ordered across multiple requests", async () => {
+  it("keeps every batch round ordered across multiple requests", async () => {
     const { calls, provider } = makeProvider([upsertResponse(), finalizeResponse()]);
     const harness = makeHarness(provider);
     const frozen = frozenCapture(harness, provider, preparedSnapshot(harness));
@@ -572,13 +567,15 @@ describe("prepared-body pipeline replay", () => {
     expect(result.processed).toBe(1);
     expect(calls).toHaveLength(2);
     const second = messagesOf(calls[1]?.merged);
-    // prefix (2) + final assistant + policy delta + instruction + round-1
-    // assistant + round-1 tool result.
-    expect(second).toHaveLength(7);
-    expect(second[5]?.role).toBe("assistant");
-    expect((second[5]?.content as Array<{ type: string }>)[0]?.type).toBe("toolCall");
-    expect(second[6]?.role).toBe("toolResult");
-    expect(second[6]?.toolCallId).toBe("c1");
+    // prefix (2) + final assistant + instruction + round-1 assistant + its
+    // batch feedback.
+    expect(second).toHaveLength(6);
+    expect(second[4]?.role).toBe("assistant");
+    const assistantText = (second[4]?.content as Array<{ type: string; text?: string }>)[0];
+    expect(assistantText?.type).toBe("text");
+    expect(assistantText?.text).toContain('"op":"upsert"');
+    expect(second[5]?.role).toBe("user");
+    expect(JSON.stringify(second[5]?.content)).toContain("state: 1 staged");
   });
 
   it("falls back to reconstruction before any request when the scope does not match", async () => {
@@ -733,7 +730,7 @@ describe("prepared-body pipeline replay", () => {
       "utf8"
     );
     expect(run).toMatch(
-      /- #1 · (replayed-body|tail-delta|consolidated) · routing_observed=no · routing=absent · headers_hook=yes · header_at_hook=no · header_at_pairing=no · model_at_hook=yes · session_at_hook=yes · paired=no · session_match=n\/a · model_match=n\/a · cache_key=no · session=yes · msgs_sha256=[0-9a-f]{64} · body=\d+B/
+      /- #1 · (replayed-body|tail-delta) · routing_observed=no · routing=absent · headers_hook=yes · header_at_hook=no · header_at_pairing=no · model_at_hook=yes · session_at_hook=yes · paired=no · session_match=n\/a · model_match=n\/a · cache_key=no · session=yes · msgs_sha256=[0-9a-f]{64} · body=\d+B/
     );
   });
 

@@ -180,14 +180,14 @@ export function formatLiveExtractionStats(
       : "";
 
   // The extraction loop's own activity: provider requests (rounds) and the
-  // memory-tool calls the model made.
+  // memory operations the model requested as batch ops.
   const speed: string[] = [];
   const requests = record.metrics?.requests ?? [];
   if (requests.length > 0) {
     const toolCalls = requests.reduce((sum, request) => sum + (request.toolCalls ?? 0), 0);
     speed.push(
       `${requests.length} request${requests.length === 1 ? "" : "s"} · ` +
-        `${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`
+        `${toolCalls} memory op${toolCalls === 1 ? "" : "s"}`
     );
   }
   const duration = totalDuration(record);

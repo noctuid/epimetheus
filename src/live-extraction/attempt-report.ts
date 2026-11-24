@@ -49,7 +49,7 @@ export interface LiveAttemptReportInput {
   priorMemories?: readonly LiveMemory[];
   error?: string;
   /** How the request preserved the wire prefix; rendered for cache forensics. */
-  prefixReuse?: "replayed-body" | "tail-delta" | "consolidated" | "shortened";
+  prefixReuse?: "replayed-body" | "tail-delta" | "shortened";
   /** Per-attempt request metrics; rendered as the UI's stats lines. */
   metrics?: LiveExtractionMetrics;
 }
@@ -99,8 +99,7 @@ export function wasLinesOf(before: LiveMemory, after: LiveMemory): string[] {
 
 const PREFIX_REUSE_NOTES: Record<NonNullable<LiveAttemptReportInput["prefixReuse"]>, string> = {
   "replayed-body": "replayed captured body (wire prefix preserved)",
-  "tail-delta": "context reconstruction with tail delta (cache reuse depends on re-serialization)",
-  consolidated: "consolidated declarations (not wire-identical — cache reuse forfeited)",
+  "tail-delta": "context reconstruction with a text tail (cache reuse depends on re-serialization)",
   shortened: "shortened prefix (cache miss expected)",
 };
 

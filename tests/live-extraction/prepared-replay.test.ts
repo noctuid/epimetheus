@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import type { Api, AssistantMessage, Model, Tool } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { streamSimple as openaiChatStreamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import type { LiveBlockDescriptor } from "../../src/live-extraction/descriptor";
 import type { LivePreparedPrefixSnapshot } from "../../src/live-extraction/prepared-capture";
@@ -20,7 +20,6 @@ import {
   replayLivePreparedBody,
   samePreparedModel,
 } from "../../src/live-extraction/prepared-replay";
-import type { LiveToolSchemaInfo } from "../../src/live-extraction/tools";
 
 function model(overrides: Partial<Model<Api>> = {}): Model<Api> {
   return {
@@ -36,16 +35,6 @@ function model(overrides: Partial<Model<Api>> = {}): Model<Api> {
     maxTokens: 4096,
     ...overrides,
   };
-}
-
-function anchoredModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
-  return model({
-    compat: {
-      supportsMidConvoSystemMessages: true,
-      supportsMidConvoToolAdditions: true,
-    } as unknown as Model<Api>["compat"],
-    ...overrides,
-  });
 }
 
 function assistant(text: string, overrides: Partial<AssistantMessage> = {}): AssistantMessage {
@@ -67,10 +56,6 @@ function assistant(text: string, overrides: Partial<AssistantMessage> = {}): Ass
     timestamp: 7,
     ...overrides,
   };
-}
-
-function toolSchema(name: string): LiveToolSchemaInfo {
-  return { name, description: `${name} desc`, parameters: { type: "object", properties: {} } };
 }
 
 function descriptor(overrides: Partial<LiveBlockDescriptor> = {}): LiveBlockDescriptor {
@@ -151,8 +136,8 @@ describe("prepared payload shape", () => {
 });
 
 describe("planLivePreparedReplay", () => {
-  it("accepts an anchored provider with a matching physical model", () => {
-    const decision = planLivePreparedReplay(snapshot(), anchoredModel());
+  it("accepts a matching physical model", () => {
+    const decision = planLivePreparedReplay(snapshot(), model());
     expect(decision.ok).toBe(true);
     if (decision.ok) {
       expect(decision.plan.kind).toBe("messages");
@@ -170,38 +155,35 @@ describe("planLivePreparedReplay", () => {
           model: "other-model",
         }),
       }),
-      anchoredModel()
+      model()
     );
     expect(decision.ok).toBe(true);
   });
 
-  it("rejects a version, model, shape, assistant, or capability mismatch", () => {
-    expect(planLivePreparedReplay(snapshot({ version: 2 as never }), anchoredModel())).toEqual({
+  it("replays regardless of whether the provider can anchor tool declarations", () => {
+    // The text tail carries no declarations, so there is nothing to anchor.
+    const unsupported = model({
+      compat: { supportsMidConvoSystemMessages: false } as unknown as Model<Api>["compat"],
+    });
+    expect(planLivePreparedReplay(snapshot(), unsupported).ok).toBe(true);
+  });
+
+  it("rejects a version, model, shape, or assistant mismatch", () => {
+    expect(planLivePreparedReplay(snapshot({ version: 2 as never }), model())).toEqual({
       ok: false,
       reason: "prepared snapshot version mismatch",
     });
-    expect(planLivePreparedReplay(snapshot(), anchoredModel({ id: "other-model" }))).toEqual({
+    expect(planLivePreparedReplay(snapshot(), model({ id: "other-model" }))).toEqual({
       ok: false,
       reason: "prepared snapshot physical model mismatch",
     });
-    expect(
-      planLivePreparedReplay(snapshot({ payload: { contents: [] } }), anchoredModel())
-    ).toEqual({ ok: false, reason: "unsupported prepared provider payload" });
-    expect(
-      planLivePreparedReplay(snapshot({ finalAssistant: undefined }), anchoredModel())
-    ).toEqual({ ok: false, reason: "prepared snapshot final assistant unavailable" });
-    // Only an explicit capability false refuses replay; absent flags do not.
-    expect(planLivePreparedReplay(snapshot(), model()).ok).toBe(true);
-    expect(
-      planLivePreparedReplay(
-        snapshot(),
-        model({
-          compat: { supportsMidConvoSystemMessages: false } as unknown as Model<Api>["compat"],
-        })
-      )
-    ).toEqual({
+    expect(planLivePreparedReplay(snapshot({ payload: { contents: [] } }), model())).toEqual({
       ok: false,
-      reason: "provider cannot anchor appended tool declarations",
+      reason: "unsupported prepared provider payload",
+    });
+    expect(planLivePreparedReplay(snapshot({ finalAssistant: undefined }), model())).toEqual({
+      ok: false,
+      reason: "prepared snapshot final assistant unavailable",
     });
   });
 });
@@ -249,7 +231,7 @@ describe("preparedSnapshotMatchesDescriptor", () => {
 
 describe("replayLivePreparedBody", () => {
   it("appends the whole serialized tail after the immutable captured prefix", () => {
-    const decision = planLivePreparedReplay(snapshot(), anchoredModel());
+    const decision = planLivePreparedReplay(snapshot(), model());
     if (!decision.ok) throw new Error("expected a replay plan");
     const captured = snapshot();
     const tail = {
@@ -274,10 +256,10 @@ describe("replayLivePreparedBody", () => {
     expect(result.model).toBe("faux-model");
   });
 
-  it("drops a captured tool choice so memory tools stay callable", () => {
+  it("drops a captured tool choice so no forced call derails the text batch", () => {
     const decision = planLivePreparedReplay(
       snapshot({ payload: { messages: [], tool_choice: "none" } }),
-      anchoredModel()
+      model()
     );
     if (!decision.ok) throw new Error("expected a replay plan");
     const result = replayLivePreparedBody(decision.plan, { messages: [{ role: "user" }] });
@@ -293,7 +275,7 @@ describe("replayLivePreparedBody", () => {
           input: [{ type: "message", role: "user", content: "PREPARED-USER" }],
         },
       }),
-      anchoredModel()
+      model()
     );
     if (!decision.ok) throw new Error("expected a replay plan");
     expect(decision.plan.kind).toBe("input");
@@ -311,7 +293,7 @@ describe("replayLivePreparedBody", () => {
   });
 
   it("fails closed on a malformed auxiliary payload", () => {
-    const decision = planLivePreparedReplay(snapshot(), anchoredModel());
+    const decision = planLivePreparedReplay(snapshot(), model());
     if (!decision.ok) throw new Error("expected a replay plan");
     expect(() => replayLivePreparedBody(decision.plan, { input: [] })).toThrow(
       "matching item list"
@@ -322,7 +304,7 @@ describe("replayLivePreparedBody", () => {
 
 describe("generation control overlay", () => {
   function plan(payload: Record<string, unknown>) {
-    const decision = planLivePreparedReplay(snapshot({ payload }), anchoredModel());
+    const decision = planLivePreparedReplay(snapshot({ payload }), model());
     if (!decision.ok) throw new Error("expected a replay plan");
     return decision.plan;
   }
@@ -452,56 +434,6 @@ describe("generation control overlay", () => {
     expect(result.top_p).toBe(0.5);
     expect(overrides).toEqual([["top_p"]]);
   });
-
-  it("sets a safe requested tool choice from the tail and drops forced/none", () => {
-    const auto = replayLivePreparedBody(
-      plan({ messages: [], tool_choice: "none" }),
-      { messages: [], tool_choice: "auto" },
-      { toolChoice: "auto" }
-    );
-    expect(auto.tool_choice).toBe("auto");
-
-    const none = replayLivePreparedBody(
-      plan({ messages: [], tool_choice: "auto" }),
-      { messages: [], tool_choice: "auto" },
-      { toolChoice: "none" }
-    );
-    expect("tool_choice" in none).toBe(false);
-
-    const forcedForeground = replayLivePreparedBody(
-      plan({ messages: [], tool_choice: { type: "function", function: { name: "codemode" } } }),
-      { messages: [], tool_choice: "auto" }
-    );
-    expect("tool_choice" in forcedForeground).toBe(false);
-  });
-
-  it("does not copy an unsafe serialized tool choice", () => {
-    const none = replayLivePreparedBody(
-      plan({ messages: [], tool_choice: "auto" }),
-      { messages: [], tool_choice: "none" },
-      { toolChoice: "auto", samplingParams: { tool_choice: "none" } }
-    );
-    expect(none.tool_choice).not.toBe("none");
-
-    const forced = { type: "function", function: { name: "bash" } };
-    const result = replayLivePreparedBody(
-      plan({ messages: [], tool_choice: "auto" }),
-      { messages: [], tool_choice: forced },
-      { toolChoice: "auto" }
-    );
-    expect(result.tool_choice).not.toEqual(forced);
-  });
-
-  it("copies provider auto/any object tool choices", () => {
-    for (const choice of [{ type: "auto" }, { type: "any" }]) {
-      const result = replayLivePreparedBody(
-        plan({ messages: [], tool_choice: "auto" }),
-        { messages: [], tool_choice: choice },
-        { toolChoice: "auto" }
-      );
-      expect(result.tool_choice).toEqual(choice);
-    }
-  });
 });
 
 describe("real SDK OpenAI serializer", () => {
@@ -572,7 +504,7 @@ describe("real SDK OpenAI serializer", () => {
           prompt_cache_key: "foreground-cache",
         },
       }),
-      anchoredModel()
+      model()
     );
     if (!decision.ok) throw new Error("expected a replay plan");
     const result = replayLivePreparedBody(decision.plan, serialized, {
@@ -597,28 +529,16 @@ describe("real SDK OpenAI serializer", () => {
 });
 
 describe("buildPreparedTailContext", () => {
-  it("returns the final assistant plus the anchored policy/tool delta", () => {
-    const context = buildPreparedTailContext(
-      snapshot(),
-      [toolSchema("hindsight_finalize_turn")],
-      anchoredModel(),
-      () => 0
-    );
-    expect(context.messages).toHaveLength(2);
-    expect(context.messages[0]).toEqual(assistant("FINAL-ASSISTANT"));
-    const delta = context.messages[1] as { role: string; content: string; toolsAdded?: Tool[] };
-    expect(delta.role).toBe("system");
-    expect(delta.content).toContain("only the Hindsight memory tools");
-    expect(delta.toolsAdded?.map((tool) => tool.name)).toEqual(["hindsight_finalize_turn"]);
+  it("returns only the settled run's final assistant", () => {
+    // The caller appends the extraction instruction (policy, schemas, and batch
+    // protocol); the tail itself starts from the final assistant alone.
+    const context = buildPreparedTailContext(snapshot());
+    expect(context.messages).toEqual([assistant("FINAL-ASSISTANT")]);
   });
 
   it("throws when the final assistant is unavailable", () => {
-    expect(() =>
-      buildPreparedTailContext(
-        snapshot({ finalAssistant: undefined }),
-        [toolSchema("x")],
-        anchoredModel()
-      )
-    ).toThrow("final assistant");
+    expect(() => buildPreparedTailContext(snapshot({ finalAssistant: undefined }))).toThrow(
+      "final assistant"
+    );
   });
 });

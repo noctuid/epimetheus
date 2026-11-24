@@ -37,6 +37,8 @@ export interface LivePromptInputs {
   CWD: string;
   CHUNK_ID: string;
   SOURCE_MAPPING: string;
+  /** Exact memory tool schemas; the only channel that always reaches the model. */
+  TOOL_SCHEMAS: string;
 }
 
 /** Rendered initial and corrective extraction suffixes. */

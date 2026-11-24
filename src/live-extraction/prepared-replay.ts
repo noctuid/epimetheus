@@ -7,17 +7,14 @@
  * captured body is never re-serialized and its provider/system/media/tools
  * fields are preserved; only an explicitly serialized minimal tail is appended.
  *
- * The tail is built by the SDK from a minimal `Context` containing the settled
- * run's final assistant, the anchored memory-tool/policy system delta, and the
- * extraction instruction plus every later tool round. Because the auxiliary
- * context is minimal, the SDK's serialized tail is appended whole: there is no
- * fixed last-N slice and no assumption about how many source messages the
- * original request contained. The captured body itself is the anchor.
+ * The tail starts from the settled run's final assistant message, and the caller
+ * appends the extraction instruction (policy, schemas, and batch protocol).
+ * Because the auxiliary context is minimal, the SDK's serialized tail is
+ * appended whole: there is no fixed last-N slice and no assumption about how
+ * many source messages the original request contained. The captured body itself
+ * is the anchor. No tool declarations are appended, so replay works on every
+ * provider: the text tail reuses the captured prefix as-is.
  *
- * Replay is only attempted when the provider can anchor appended declarations at
- * the tail (`supportsMidConvo*`), the physical model matches, and the payload is
- * a known `messages`/`input` shape. Anything else is reported before any request
- * is sent so the caller can use the existing reconstruction pipeline instead.
  * Pure helpers only: no I/O, no model calls, no host mutation.
  */
 
@@ -29,9 +26,7 @@ import type {
   ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { LiveBlockDescriptor } from "./descriptor";
-import { appendMemoryToolDeclarations, detectToolAdditionCapability } from "./prefix";
 import type { LivePreparedModel, LivePreparedPrefixSnapshot } from "./prepared-capture";
-import type { LiveToolSchemaInfo } from "./tools";
 
 /** Provider body key a prepared snapshot can replay. */
 export type LivePreparedPayloadKind = "messages" | "input";
@@ -65,7 +60,7 @@ export type LivePreparedReplayDecision =
  */
 export type LivePreparedRequestedOptions = Pick<
   ModelsSimpleStreamOptions,
-  "maxTokens" | "temperature" | "reasoning" | "thinkingBudgets" | "samplingParams" | "toolChoice"
+  "maxTokens" | "temperature" | "reasoning" | "thinkingBudgets" | "samplingParams"
 >;
 
 /**
@@ -125,9 +120,9 @@ function overlayKey(
  * Overlay only the generation controls the extraction explicitly requested,
  * taking their provider-serialized values from the tail. A field the SDK added
  * by default is never copied, and the foreground body's fields are preserved
- * when the option was not requested. Only serialized choices that still allow
- * tools (auto/required/any strings or provider object forms) are copied; a
- * forced/none choice is dropped so it cannot disable the memory tools.
+ * when the option was not requested. The captured tool choice is always
+ * dropped: everything is carried as text, so a forced tool choice is never
+ * wanted.
  */
 function overlayGenerationControls(
   body: Record<string, unknown>,
@@ -135,7 +130,6 @@ function overlayGenerationControls(
   requested: LivePreparedRequestedOptions | undefined,
   onOverrides: ((keys: readonly string[]) => void) | undefined
 ): void {
-  const foregroundChoice = body.tool_choice ?? body.toolChoice;
   delete body.tool_choice;
   delete body.toolChoice;
   if (!requested) {
@@ -158,35 +152,11 @@ function overlayGenerationControls(
       if (key in requested.samplingParams) overlayKey(body, tail, key, changed);
     }
   }
-  const choice = requested.toolChoice as string | undefined;
-  if (
-    (choice === "auto" || choice === "required") &&
-    "tool_choice" in tail &&
-    isSafeSerializedToolChoice(tail.tool_choice)
-  ) {
-    body.tool_choice = structuredClone(tail.tool_choice);
-    if (JSON.stringify(foregroundChoice) !== JSON.stringify(body.tool_choice)) {
-      changed.push("tool_choice");
-    }
-  }
   if (changed.length > 0) onOverrides?.(changed);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-/**
- * Whether a serialized tool choice still allows the model to call tools.
- * Accepts auto/required/any strings and the provider object forms (`{type:"auto"}`,
- * `{type:"any"}`); a `none` string or forced-tool object is unsafe.
- */
-function isSafeSerializedToolChoice(value: unknown): boolean {
-  const safe = (choice: unknown): boolean =>
-    typeof choice === "string" && ["auto", "required", "any"].includes(choice.toLowerCase());
-  if (typeof value === "string") return safe(value);
-  if (isRecord(value)) return safe(value.type);
-  return false;
 }
 
 /** Provider body key the snapshot replays, or undefined for an unknown shape. */
@@ -217,7 +187,7 @@ function isFinalAssistant(value: unknown): value is AssistantMessage {
  */
 export function planLivePreparedReplay(
   snapshot: LivePreparedPrefixSnapshot,
-  model: Pick<Model<Api>, "provider" | "id" | "api" | "compat">
+  model: Pick<Model<Api>, "provider" | "id" | "api">
 ): LivePreparedReplayDecision {
   if (snapshot.version !== 1) {
     return { ok: false, reason: "prepared snapshot version mismatch" };
@@ -231,9 +201,6 @@ export function planLivePreparedReplay(
   }
   if (!isFinalAssistant(snapshot.finalAssistant)) {
     return { ok: false, reason: "prepared snapshot final assistant unavailable" };
-  }
-  if (!detectToolAdditionCapability(model).anchoredAdditions) {
-    return { ok: false, reason: "provider cannot anchor appended tool declarations" };
   }
   return { ok: true, plan: { kind, model: snapshot.model, snapshot } };
 }
@@ -265,9 +232,10 @@ export function preparedSnapshotMatchesDescriptor(
  * Append the SDK-serialized minimal tail to the immutable captured body. The
  * captured prefix is cloned, the whole auxiliary item list is appended (no
  * last-N slice), and provider/system/media/tools fields are preserved. The
- * captured `tool_choice` is dropped so a foreground forced/none choice cannot
- * suppress the memory tools; provider default (auto) then applies. Explicit
- * generation controls requested for the extraction are overlaid from the tail.
+ * captured `tool_choice` is dropped so a forced foreground tool call cannot
+ * derail the text-batch extraction; provider default (auto) then applies.
+ * Explicit generation controls requested for the extraction are overlaid from
+ * the tail.
  */
 export function replayLivePreparedBody(
   plan: LivePreparedReplayPlan,
@@ -298,23 +266,13 @@ export function replayLivePreparedBody(
 
 /**
  * Build the minimal SDK context whose serialization becomes the appended tail:
- * the settled run's final assistant, then the anchored memory-tool/policy system
- * delta. The caller appends the Markdown instruction and later rounds. Only the
- * returned context is serialized; the captured prefix is never reserialized.
+ * the settled run's final assistant only. The caller appends the extraction
+ * instruction (policy, schemas, and batch protocol) and every later round. Only
+ * the returned context is serialized; the captured prefix is never reserialized.
  */
-export function buildPreparedTailContext(
-  snapshot: LivePreparedPrefixSnapshot,
-  tools: readonly LiveToolSchemaInfo[],
-  model: Pick<Model<Api>, "api" | "compat">,
-  now?: () => number
-): Context {
+export function buildPreparedTailContext(snapshot: LivePreparedPrefixSnapshot): Context {
   if (!isFinalAssistant(snapshot.finalAssistant)) {
     throw new Error("prepared replay: final assistant is unavailable");
   }
-  const base: Context = { messages: [snapshot.finalAssistant] };
-  return appendMemoryToolDeclarations(base, tools, {
-    model,
-    capability: { anchoredAdditions: true, api: String(model.api ?? "") },
-    ...(now ? { now } : {}),
-  }).context;
+  return { messages: [snapshot.finalAssistant] };
 }

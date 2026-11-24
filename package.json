@@ -65,7 +65,6 @@
     "@earendil-works/pi-tui": ">=1.5.2"
   },
   "dependencies": {
-    "@earendil-works/pi-codemode": "1.5.2",
     "@vectorize-io/hindsight-client": "0.8.3",
     "jsonc-parser": "^3.3.1",
     "typebox": "^1.1.24"

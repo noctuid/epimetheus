@@ -114,35 +114,38 @@ function assistant(
   };
 }
 
-function finalizeCall(id: string) {
-  return { type: "toolCall" as const, id, name: "hindsight_finalize_turn", arguments: {} };
+function finalizeCall(_id: string) {
+  return { type: "text" as const, text: JSON.stringify({ ops: [{ op: "finalize" }] }) };
 }
 
 function upsertCall(
-  id: string,
+  _id: string,
   text: string,
   causal?: { chunk_id: string; memory_id: number },
   ref?: { chunk_id: string; memory_id: number }
 ) {
   return {
-    type: "toolCall" as const,
-    id,
-    name: "hindsight_upsert_memories",
-    arguments: {
-      memories: [
+    type: "text" as const,
+    text: JSON.stringify({
+      ops: [
         {
-          ...(ref ? { ref } : {}),
-          what: text,
-          fact_type: "world",
-          context: "integration context",
-          source_refs: [{ content_index: 0 }],
-          start: null,
-          end: null,
-          entities: [],
-          causal_relations: causal ? [{ target_memory_ref: causal }] : [],
+          op: "upsert",
+          memories: [
+            {
+              ...(ref ? { ref } : {}),
+              what: text,
+              fact_type: "world",
+              context: "integration context",
+              source_refs: [{ content_index: 0 }],
+              start: null,
+              end: null,
+              entities: [],
+              causal_relations: causal ? [{ target_memory_ref: causal }] : [],
+            },
+          ],
         },
       ],
-    },
+    }),
   };
 }
 
@@ -1006,15 +1009,11 @@ describe("redo intent", () => {
   it("a reroll can re-assert its block's earlier-record removal", async () => {
     const harness = makeHarness();
     const fake = fakeClient();
-    const removeCall = (id: string, refs: Array<{ chunk_id: string; memory_id: number }>) => ({
-      type: "toolCall" as const,
-      id,
-      name: "hindsight_remove_memories",
-      arguments: {
-        refs,
-        evidence_refs: [{ content_index: 0 }],
-        reason: "retracted",
-      },
+    const removeCall = (_id: string, refs: Array<{ chunk_id: string; memory_id: number }>) => ({
+      type: "text" as const,
+      text: JSON.stringify({
+        ops: [{ op: "remove", refs, evidence_refs: [{ content_index: 0 }], reason: "retracted" }],
+      }),
     });
 
     // Block one creates OLD; block two removes it with current-turn evidence.

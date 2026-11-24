@@ -17,12 +17,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import {
-  fauxAssistantMessage,
-  fauxToolCall,
-  type JsonObject,
-  type ProviderHeaders,
-} from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, type ProviderHeaders } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -659,21 +654,26 @@ mock.module("../../src/client", () => ({
   },
 }));
 
-function memoryArgs(): JsonObject {
-  return {
-    memories: [
+function upsertBatch(): string {
+  return JSON.stringify({
+    ops: [
       {
-        text: "new memory",
-        fact_type: "experience",
-        context: "current context",
-        source_refs: [{ content_index: 0 }],
-        start: null,
-        end: null,
-        entities: [],
-        causal_relations: [],
+        op: "upsert",
+        memories: [
+          {
+            what: "new memory",
+            fact_type: "experience",
+            context: "current context",
+            source_refs: [{ content_index: 0 }],
+            start: null,
+            end: null,
+            entities: [],
+            causal_relations: [],
+          },
+        ],
       },
     ],
-  } as unknown as JsonObject;
+  });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 8_000): Promise<void> {
@@ -719,9 +719,7 @@ describe("native SDK live routing replay", () => {
             auxHeaders.push(options?.headers?.["X-NW-Conversation-ID"]);
             expect(options?.headers?.["X-Hindsight-Main-Only"]).toBeUndefined();
             await gate;
-            return fauxAssistantMessage([fauxToolCall("hindsight_upsert_memories", memoryArgs())], {
-              stopReason: "toolUse",
-            });
+            return fauxAssistantMessage(upsertBatch());
           },
           async (context, options, _state, model) => {
             mainHeaders.push(options?.headers?.["X-NW-Conversation-ID"]);
@@ -731,9 +729,7 @@ describe("native SDK live routing replay", () => {
           async (_context, options) => {
             auxHeaders.push(options?.headers?.["X-NW-Conversation-ID"]);
             expect(options?.headers?.["X-Hindsight-Main-Only"]).toBeUndefined();
-            return fauxAssistantMessage([fauxToolCall("hindsight_finalize_turn", {})], {
-              stopReason: "toolUse",
-            });
+            return fauxAssistantMessage(JSON.stringify({ ops: [{ op: "finalize" }] }));
           },
         ]);
 

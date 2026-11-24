@@ -37,7 +37,6 @@ import {
   readLiveSnapshot,
   readLiveSourceChunk,
 } from "../../src/live-extraction/store";
-import { liveMemoryToolNames } from "../../src/live-extraction/tools";
 import { updateSessionMetadata } from "../../src/meta";
 import { getPendingMarkerIds, hasPendingFlag, touchPendingFlag } from "../../src/queue";
 import { markStartupReady, resetRuntimeState } from "../../src/runtime-state";
@@ -200,7 +199,7 @@ async function settleRun(harness: RealHarness, text = "Hello world"): Promise<st
 }
 
 describe("real SessionManager settled-run integration", () => {
-  it("sends prepared worker declarations, stream options, and the request-time model", async () => {
+  it("sends the extraction instruction tail, stream options, and the request-time model", async () => {
     const calls: Array<{
       model: Model<Api>;
       context: { messages: Array<Record<string, unknown>> };
@@ -215,20 +214,11 @@ describe("real SessionManager settled-run integration", () => {
             context: typedContext,
             options: (options ?? {}) as Record<string, unknown>,
           });
-          // A real provider cannot call undeclared worker tools: fail closed if
-          // the memory-tool declarations are missing from the prepared context.
-          const declared = typedContext.messages
-            .filter((message) => message.role === "system" && Array.isArray(message.toolsAdded))
-            .flatMap((message) => message.toolsAdded as Array<{ name?: unknown }>);
-          const names = new Set(declared.map((tool) => tool.name));
-          for (const required of liveMemoryToolNames()) {
-            if (!names.has(required)) throw new Error(`undeclared worker tool: ${required}`);
-          }
+          // The extraction is carried as ordinary text: no declarations are
+          // sent, so the provider must accept a plain-text reply.
           return {
             role: "assistant",
-            content: [
-              { type: "toolCall", id: "f1", name: "hindsight_finalize_turn", arguments: {} },
-            ],
+            content: [{ type: "text", text: '{"ops": [{"op": "finalize"}]}' }],
             api: "faux",
             provider: "faux",
             model: providerModel.id,
@@ -240,7 +230,7 @@ describe("real SessionManager settled-run integration", () => {
               totalTokens: 2,
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
             },
-            stopReason: "toolUse",
+            stopReason: "stop",
             timestamp: Date.now(),
           };
         },
@@ -321,12 +311,20 @@ describe("real SessionManager settled-run integration", () => {
     expect(call?.options.cacheRetention).toBe("long");
     expect(call?.options.toolChoice).not.toBe("none");
     // The captured prefix is unchanged; the final native assistant was
-    // appended, and only the extraction suffix follows it.
+    // appended, and only the extraction instruction follows it as a text tail.
     const messages = call?.context.messages ?? [];
     expect(messages.slice(0, observedPrefix.length)).toEqual(observedPrefix);
     expect(messages[observedPrefix.length]?.role).toBe("assistant");
     expect(JSON.stringify(messages[observedPrefix.length])).toContain("final answer");
     expect(messages.length).toBeGreaterThan(observedPrefix.length + 1);
+    const instruction = JSON.stringify(messages[observedPrefix.length + 1]);
+    expect(instruction).toContain("Reply with ordinary text containing exactly one JSON batch");
+    expect(instruction).toContain("hindsight_finalize_turn");
+    // The host answered the batch with the final state line.
+    expect(JSON.stringify(messages.at(-1))).toContain("state: 0 staged · 0 removed · finalized");
+    expect(
+      messages.some((message) => message.role === "system" && Array.isArray(message.toolsAdded))
+    ).toBe(false);
     getActiveLiveRuntime()?.dispose();
   });
 
@@ -367,7 +365,10 @@ describe("real SessionManager settled-run integration", () => {
           return {
             role: "assistant",
             content: [
-              { type: "toolCall", id: "f1", name: "hindsight_finalize_turn", arguments: {} },
+              {
+                type: "text",
+                text: JSON.stringify({ ops: [{ op: "finalize" }] }),
+              },
             ],
             api: "faux",
             provider: "faux",
@@ -643,7 +644,7 @@ function finalizeOnlyStream() {
   return scriptedStream([
     {
       role: "assistant",
-      content: [{ type: "toolCall", id: "f1", name: "hindsight_finalize_turn", arguments: {} }],
+      content: [{ type: "text", text: JSON.stringify({ ops: [{ op: "finalize" }] }) }],
       api: "faux",
       provider: "faux",
       model: "faux-model",
@@ -1060,30 +1061,33 @@ const assistantTurn = (
     stopReason: "toolUse",
     timestamp: Date.now(),
   }) as unknown as Parameters<typeof scriptedStream>[0][number];
-const upsert = (what: string, id: string) =>
+const upsert = (what: string, _id: string) =>
   assistantTurn([
     {
-      type: "toolCall",
-      id,
-      name: "hindsight_upsert_memories",
-      arguments: {
-        memories: [
+      type: "text",
+      text: JSON.stringify({
+        ops: [
           {
-            what,
-            fact_type: "experience",
-            context: "current context",
-            source_refs: [{ content_index: 0 }],
-            start: null,
-            end: null,
-            entities: [],
-            causal_relations: [],
+            op: "upsert",
+            memories: [
+              {
+                what,
+                fact_type: "experience",
+                context: "current context",
+                source_refs: [{ content_index: 0 }],
+                start: null,
+                end: null,
+                entities: [],
+                causal_relations: [],
+              },
+            ],
           },
         ],
-      },
+      }),
     },
   ]);
-const finalize = (id: string) =>
-  assistantTurn([{ type: "toolCall", id, name: "hindsight_finalize_turn", arguments: {} }]);
+const finalize = (_id: string) =>
+  assistantTurn([{ type: "text", text: JSON.stringify({ ops: [{ op: "finalize" }] }) }]);
 
 describe("redo replaces its block", () => {
   it("a reroll never unions with the attempt it supersedes", async () => {

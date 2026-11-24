@@ -38,6 +38,7 @@ import {
   liveDisplayRecordsLoader,
   readLiveDisplayRecords,
 } from "../../src/live-extraction/display-store";
+import type { LiveDisplayRecord } from "../../src/live-extraction/display-types";
 import {
   isProviderErrorOnlyRange,
   liveBlockIdFor,
@@ -135,29 +136,34 @@ function assistant(
   };
 }
 
-function finalizeCall(id: string) {
-  return { type: "toolCall" as const, id, name: "hindsight_finalize_turn", arguments: {} };
+/** One response's batch text, built from ops the model would send. */
+function batchContent(ops: unknown[]) {
+  return { type: "text" as const, text: JSON.stringify({ ops }) };
 }
 
-function upsertCall(id: string, text: string) {
+function finalizeCall(_id: string) {
+  return batchContent([{ op: "finalize" }]);
+}
+
+function upsertCall(_id: string, text: string) {
+  return batchContent([{ op: "upsert", memories: [memoryInput(text)] }]);
+}
+
+/** A response whose text is exactly one JSON batch (the primary carrier). */
+function batchMessage(ops: unknown[], stopReason: StopReason = "stop"): AssistantMessage {
+  return assistant([{ type: "text", text: JSON.stringify({ ops }) }], stopReason);
+}
+
+function memoryInput(text: string) {
   return {
-    type: "toolCall" as const,
-    id,
-    name: "hindsight_upsert_memories",
-    arguments: {
-      memories: [
-        {
-          what: text,
-          fact_type: "world",
-          context: "integration context",
-          source_refs: [{ content_index: 0 }],
-          start: null,
-          end: null,
-          entities: [],
-          causal_relations: [],
-        },
-      ],
-    },
+    what: text,
+    fact_type: "world",
+    context: "integration context",
+    source_refs: [{ content_index: 0 }],
+    start: null,
+    end: null,
+    entities: [],
+    causal_relations: [],
   };
 }
 
@@ -605,6 +611,67 @@ describe("processLiveQueue", () => {
   });
 });
 
+describe("live request metrics", () => {
+  it("a batch-only round reports its operations to the running metrics", async () => {
+    const harness = makeHarness();
+    enqueueRange(harness, messageEntryIds(harness));
+    const updates: LiveDisplayRecord[] = [];
+    const stream = scriptedStream([
+      batchMessage([
+        { op: "upsert", memories: [memoryInput("first fact")] },
+        { op: "upsert", memories: [memoryInput("second fact")] },
+      ]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+
+    const result = await processLiveQueue({
+      ...baseOptions(harness, stream),
+      onUpdate: (record) => updates.push(record),
+    });
+
+    expect(result.processed).toBe(1);
+    // The record carries the requested batch count before the observer fires,
+    // so its running update already shows both operations instead of a zero.
+    const running = updates.find(
+      (record) => record.status === "running" && record.metrics?.requests.length === 1
+    );
+    expect(running?.metrics?.requests[0]?.toolCalls).toBe(2);
+    const complete = updates.findLast((record) => record.status === "complete");
+    expect(complete?.metrics?.requests.map((request) => request.toolCalls)).toEqual([2, 1]);
+  });
+
+  it("counts emitted native calls as zero memory operations", async () => {
+    const harness = makeHarness();
+    enqueueRange(harness, messageEntryIds(harness));
+    const updates: LiveDisplayRecord[] = [];
+    const stream = scriptedStream([
+      assistant([
+        {
+          type: "toolCall",
+          id: "batch-native-valid",
+          name: "hindsight_finalize_turn",
+          arguments: {},
+        },
+      ]),
+      batchMessage([{ op: "finalize" }]),
+    ]);
+
+    const result = await processLiveQueue({
+      ...baseOptions(harness, stream),
+      onUpdate: (record) => updates.push(record),
+    });
+
+    expect(result.processed).toBe(1);
+    const running = updates.find(
+      (record) => record.status === "running" && record.metrics?.requests.length === 1
+    );
+    // The stray call is captured but never executed or counted.
+    expect(running?.metrics?.requests[0]?.toolCalls).toBe(0);
+    const complete = updates.findLast((record) => record.status === "complete");
+    expect(complete?.metrics?.requests.map((request) => request.toolCalls)).toEqual([0, 1]);
+  });
+});
+
 describe("extraction pause", () => {
   it("starts no request and preserves queued work while paused", async () => {
     const harness = makeHarness();
@@ -839,7 +906,7 @@ describe("one block at a time (extract-redo / extract-step)", () => {
     // The UI's stats lines live here too: request/tool activity and the
     // token/context/cost accounting for the attempt.
     expect(report).toContain("## Stats");
-    expect(report).toContain("2 requests · 2 tool calls");
+    expect(report).toContain("2 requests · 2 memory ops");
     // The per-request in-progress rewrites are replaced by the final outcome.
     expect(report).toContain("- Attempt: 1 · complete");
     expect(report).not.toContain("in progress");

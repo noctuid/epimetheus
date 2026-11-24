@@ -3,9 +3,7 @@
  *
  * These exercise the real production helpers against the Pi 1.0.4 public API.
  * Capture uses a fake Pi boundary and a real temporary session file; the parent
- * session manager is never touched. The anchored/consolidated append paths are
- * driven through the explicit capability override so both wire outcomes are
- * covered without a provider call.
+ * session manager is never touched.
  */
 
 import { afterAll, describe, expect, it } from "bun:test";
@@ -15,10 +13,8 @@ import { join } from "node:path";
 import {
   type Api,
   type AssistantMessage,
-  type Context,
   createFauxCore,
   fauxAssistantMessage,
-  getDeclaredTools,
   type Message,
   type Model,
   type SystemMessage,
@@ -47,17 +43,12 @@ import {
 } from "../../src/live-extraction/capture";
 import { findUnsafeMetadataKeys } from "../../src/live-extraction/descriptor";
 import {
-  appendMemoryToolDeclarations,
   applyForcedSystemPrompt,
   applyLiveProjection,
-  detectToolAdditionCapability,
   filterHiddenDeclarations,
-  LIVE_MEMORY_TOOL_POLICY,
-  type LiveToolAdditionCapability,
   normalizeLiveProjection,
 } from "../../src/live-extraction/prefix";
 import { savedResolvedOptions } from "../../src/live-extraction/resolved-options";
-import type { LiveToolSchemaInfo } from "../../src/live-extraction/tools";
 import { setupTempAgentDir } from "../fixtures";
 
 /* ------------------------------------------------------------------ */
@@ -65,10 +56,6 @@ import { setupTempAgentDir } from "../fixtures";
 /* ------------------------------------------------------------------ */
 
 function tool(name: string): Tool {
-  return { name, description: `${name} desc`, parameters: { type: "object" } };
-}
-
-function schema(name: string): LiveToolSchemaInfo {
   return { name, description: `${name} desc`, parameters: { type: "object" } };
 }
 
@@ -114,10 +101,6 @@ function model(overrides: Partial<Model<Api>> = {}): Model<Api> {
     maxTokens: 4096,
     ...overrides,
   };
-}
-
-function withCompat(compat: Record<string, boolean>, api = "openai-completions"): Model<Api> {
-  return model({ api, compat } as Partial<Model<Api>>);
 }
 
 function messageText(message: Message): string {
@@ -195,202 +178,6 @@ describe("live prefix projection", () => {
   it("leaves a matching system prompt unchanged", () => {
     const messages: Message[] = [systemMessage({ content: "SAME" }), userMessage("hi")];
     expect(applyForcedSystemPrompt(messages, "SAME").forced).toBe(false);
-  });
-
-  it("tracks first-declaration tool names without duplication", () => {
-    const messages: Message[] = [
-      systemMessage({ toolsAdded: [tool("a"), tool("b")] }),
-      systemMessage({ toolsAdded: [tool("a"), tool("c")] }),
-    ];
-    expect(getDeclaredTools(messages).map((entry) => entry.name)).toEqual(["a", "b", "c"]);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/* tool addition capability + append                                   */
-/* ------------------------------------------------------------------ */
-
-describe("memory-tool declaration append", () => {
-  it("anchors additions on absent flags and refuses only on an explicit false", () => {
-    // An absent flag means the registry does not model the capability; only an
-    // explicit false disables tail anchoring (consolidation would break the
-    // inherited wire prefix and forfeit prompt-cache reuse).
-    expect(detectToolAdditionCapability(model())).toEqual({
-      anchoredAdditions: true,
-      api: "faux",
-    });
-    expect(
-      detectToolAdditionCapability(
-        withCompat({ supportsMidConvoSystemMessages: true, supportsMidConvoToolAdditions: true })
-      ).anchoredAdditions
-    ).toBe(true);
-    expect(
-      detectToolAdditionCapability(withCompat({ supportsMidConvoSystemMessages: true }))
-        .anchoredAdditions
-    ).toBe(true);
-    expect(
-      detectToolAdditionCapability(
-        withCompat(
-          { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
-          "anthropic-messages"
-        )
-      ).anchoredAdditions
-    ).toBe(true);
-    expect(
-      detectToolAdditionCapability(withCompat({ supportsMidConvoSystemMessages: false }))
-        .anchoredAdditions
-    ).toBe(false);
-    expect(
-      detectToolAdditionCapability(
-        withCompat({
-          supportsMidConvoToolAdditions: false,
-          supportsMidConvoToolChanges: false,
-          supportsAdditionalTools: false,
-          supportsToolSearch: false,
-        })
-      ).anchoredAdditions
-    ).toBe(false);
-  });
-
-  it("honors an explicit false on the flag its API family actually uses", () => {
-    // Each API family models mid-conversation additions with a different flag;
-    // an absent flag from another family must not overrule an explicit false.
-    expect(
-      detectToolAdditionCapability(
-        withCompat(
-          { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: false },
-          "anthropic-messages"
-        )
-      ).anchoredAdditions
-    ).toBe(false);
-    expect(
-      detectToolAdditionCapability(
-        withCompat(
-          {
-            supportsMidConvoSystemMessages: true,
-            supportsAdditionalTools: false,
-            supportsToolSearch: false,
-          },
-          "openai-responses"
-        )
-      ).anchoredAdditions
-    ).toBe(false);
-    expect(
-      detectToolAdditionCapability(
-        withCompat(
-          { supportsMidConvoSystemMessages: true, supportsMidConvoToolAdditions: false },
-          "openai-completions"
-        )
-      ).anchoredAdditions
-    ).toBe(false);
-  });
-
-  it("appends a tail system delta and leaves the earlier declarations intact", () => {
-    const leading = systemMessage({ content: "SYSTEM", toolsAdded: [tool("read")] });
-    const context: Context = { messages: [leading, userMessage("hi")] };
-    const capability: LiveToolAdditionCapability = {
-      anchoredAdditions: true,
-      api: "anthropic-messages",
-    };
-    const result = appendMemoryToolDeclarations(context, [schema("hindsight_finalize_turn")], {
-      model: model(),
-      capability,
-    });
-    expect(result.mode).toBe("system-delta");
-    expect(result.cacheUncertain).toBe(false);
-    expect(result.warning).toBeUndefined();
-    expect(result.context.messages[0]).toEqual(leading);
-    const tail = result.context.messages.at(-1) as SystemMessage;
-    expect(tail.role).toBe("system");
-    expect(tail.content).toContain(LIVE_MEMORY_TOOL_POLICY);
-    expect(tail.content).toContain("only the Hindsight memory tools");
-    expect(tail.content).toContain("entirely inert");
-    // The exact schemas ride the delta text — the one channel that always
-    // reaches the model regardless of provider tool-declaration support.
-    expect(tail.content).toContain('"name":"hindsight_finalize_turn"');
-    expect(tail.toolsAdded?.map((entry) => entry.name)).toEqual(["hindsight_finalize_turn"]);
-    expect(context.messages).toHaveLength(2);
-  });
-
-  it("keeps the inherited prefix byte-identical while adding the policy tail", () => {
-    const leading = systemMessage({
-      content: "SYSTEM",
-      sections: { preamble: "PREAMBLE" },
-      toolsAdded: [tool("read"), tool("hidden")],
-      timestamp: 11,
-    });
-    const history: Message[] = [leading, userMessage("hi"), assistantMessage("reply")];
-    const context: Context = { messages: history };
-    const result = appendMemoryToolDeclarations(context, [schema("hindsight_upsert_memories")], {
-      model: model(),
-      capability: { anchoredAdditions: true, api: "anthropic-messages" },
-    });
-    // The inherited prefix is the same objects, unmodified and un-reordered.
-    expect(result.context.messages.slice(0, history.length)).toEqual(history);
-    result.context.messages.slice(0, history.length).forEach((message, index) => {
-      expect(message).toBe(history[index]!);
-    });
-    expect(result.context.messages).toHaveLength(history.length + 1);
-    const tail = result.context.messages.at(-1) as SystemMessage;
-    expect(tail.content).toContain(LIVE_MEMORY_TOOL_POLICY);
-    expect(tail.content).toContain('"name":"hindsight_upsert_memories"');
-    expect(tail.toolsAdded?.map((entry) => entry.name)).toEqual(["hindsight_upsert_memories"]);
-  });
-
-  it("never rewrites the request tool list", () => {
-    const inherited = tool("read");
-    const context: Context = { messages: [userMessage("hi")], tools: [inherited] };
-    const result = appendMemoryToolDeclarations(context, [schema("hindsight_read_memories")], {
-      model: model(),
-      capability: { anchoredAdditions: false, api: "faux" },
-    });
-    expect(result.mode).toBe("consolidated-system");
-    expect(result.context.tools).toEqual([inherited]);
-    expect(context.tools).toEqual([inherited]);
-    expect(result.context.messages.at(-1)?.role).toBe("system");
-  });
-
-  it("warns when the provider consolidates the appended delta", () => {
-    const capability: LiveToolAdditionCapability = {
-      anchoredAdditions: false,
-      api: "openai-completions",
-    };
-    const result = appendMemoryToolDeclarations(
-      { messages: [userMessage("hi")] },
-      [schema("hindsight_find_memories")],
-      { model: model(), capability }
-    );
-    expect(result.mode).toBe("consolidated-system");
-    expect(result.cacheUncertain).toBe(true);
-    expect(result.warning).toContain("consolidates");
-    expect(result.warning).toContain("not wire-identical");
-  });
-
-  it("does not declare a memory tool twice", () => {
-    const first = appendMemoryToolDeclarations(
-      { messages: [userMessage("hi")] },
-      [schema("hindsight_read_memories")],
-      { model: model() }
-    );
-    const second = appendMemoryToolDeclarations(
-      first.context,
-      [schema("hindsight_read_memories")],
-      { model: model() }
-    );
-    expect(second.declaredToolNames).toEqual([]);
-    expect(getDeclaredTools(second.context.messages).map((entry) => entry.name)).toEqual([
-      "hindsight_read_memories",
-    ]);
-  });
-
-  it("rejects an incomplete declaration", () => {
-    expect(() =>
-      appendMemoryToolDeclarations(
-        { messages: [] },
-        [{ name: "hindsight_finalize_turn", description: "", parameters: {} }],
-        { model: model() }
-      )
-    ).toThrow("description");
   });
 });
 

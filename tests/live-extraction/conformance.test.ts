@@ -140,30 +140,33 @@ function assistant(content: AssistantMessage["content"], stopReason: "toolUse" |
   };
 }
 
-function upsertCall(id: string, text: string) {
+function upsertCall(_id: string, text: string) {
   return {
-    type: "toolCall" as const,
-    id,
-    name: "hindsight_upsert_memories",
-    arguments: {
-      memories: [
+    type: "text" as const,
+    text: JSON.stringify({
+      ops: [
         {
-          what: text,
-          fact_type: "world",
-          context: "conformance context",
-          source_refs: [{ content_index: 0 }],
-          start: null,
-          end: null,
-          entities: [],
-          causal_relations: [],
+          op: "upsert",
+          memories: [
+            {
+              what: text,
+              fact_type: "world",
+              context: "conformance context",
+              source_refs: [{ content_index: 0 }],
+              start: null,
+              end: null,
+              entities: [],
+              causal_relations: [],
+            },
+          ],
         },
       ],
-    },
+    }),
   };
 }
 
-function finalizeCall(id: string) {
-  return { type: "toolCall" as const, id, name: "hindsight_finalize_turn", arguments: {} };
+function finalizeCall(_id: string) {
+  return { type: "text" as const, text: JSON.stringify({ ops: [{ op: "finalize" }] }) };
 }
 
 function fakeClient(overrides: Partial<HindsightClientWrapper> = {}): HindsightClientWrapper {

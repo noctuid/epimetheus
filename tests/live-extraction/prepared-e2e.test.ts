@@ -45,7 +45,6 @@ import {
 import type { HindsightClientWrapper } from "../../src/client";
 import type { HindsightConfig } from "../../src/config";
 import { LIVE_EXTRACTION_METHOD } from "../../src/live-extraction/descriptor";
-import { LIVE_MEMORY_TOOL_POLICY } from "../../src/live-extraction/prefix";
 import {
   livePreparedSnapshotPath,
   readLivePreparedSnapshot,
@@ -406,15 +405,23 @@ describe("native full-root prepared-body E2E", () => {
         })(),
         // Auxiliary rounds, in order.
         assistantMessage(
-          [toolCall("c1", "hindsight_find_memories", { query: "anything" })],
+          [{ type: "text", text: JSON.stringify({ ops: [{ op: "find", from_run: "last" }] }) }],
+          "stop"
+        ),
+        assistantMessage(
+          [
+            {
+              type: "text",
+              text: JSON.stringify({ ops: [{ op: "upsert", ...upsertArgs("E2E memory") }] }),
+            },
+            toolCall("c3", "read", { path: "/etc/passwd" }),
+          ],
           "toolUse"
         ),
         assistantMessage(
-          [toolCall("c2", "hindsight_upsert_memories", upsertArgs("E2E memory"))],
-          "toolUse"
+          [{ type: "text", text: JSON.stringify({ ops: [{ op: "finalize" }] }) }],
+          "stop"
         ),
-        assistantMessage([toolCall("c3", "read", { path: "/etc/passwd" })], "toolUse"),
-        assistantMessage([toolCall("c4", "hindsight_finalize_turn", {})], "toolUse"),
       ],
     };
     let releaseGate: (() => void) | undefined;
@@ -449,7 +456,7 @@ describe("native full-root prepared-body E2E", () => {
       await waitForComplete(sessionId);
 
       // 2. The aux rounds were serialized and replayed in order.
-      expect(script.bodies.length).toBe(5);
+      expect(script.bodies.length).toBe(4);
       const mainInput = inputItems(main);
       const firstAux = script.bodies[1] as Record<string, unknown>;
       const firstAuxInput = inputItems(firstAux);
@@ -462,18 +469,18 @@ describe("native full-root prepared-body E2E", () => {
       expect(firstAuxJson).toContain("hindsight_upsert_memories");
       expect(firstAuxJson).toContain("hindsight_finalize_turn");
       const appended = firstAuxInput.slice(mainInput.length);
-      const additionalTools = appended.find((item) => item.type === "additional_tools");
-      expect(additionalTools).toBeDefined();
-      const declaredNames = (additionalTools?.tools as Array<{ name?: unknown }>).map(
-        (tool) => tool.name
-      );
-      expect(declaredNames).toContain("hindsight_upsert_memories");
-      expect(declaredNames).toContain("hindsight_finalize_turn");
-      expect(JSON.stringify(appended)).toContain(LIVE_MEMORY_TOOL_POLICY);
+      // The tail is the settled final assistant plus the extraction instruction:
+      // policy, batch protocol, and schemas as text. No declarations are appended.
+      expect(appended.some((item) => item.type === "additional_tools")).toBe(false);
+      const appendedJson = JSON.stringify(appended);
+      expect(appendedJson).toContain("Reply with ordinary text containing exactly one JSON batch");
+      expect(appendedJson).toContain("hindsight_upsert_memories");
+      expect(appendedJson).toContain("hindsight_finalize_turn");
 
-      // 3. The unknown inherited tool was rejected, not executed.
-      const finalizeRound = JSON.stringify(script.bodies[4]);
-      expect(finalizeRound).toContain("call ONLY the Hindsight memory tools by name");
+      // 3. The stray inherited tool call was ignored, not executed.
+      const finalizeRound = JSON.stringify(script.bodies[3]);
+      expect(finalizeRound).toContain("1 tool call(s) ignored");
+      expect(finalizeRound).toContain("memory operations must be JSON batch ops");
 
       // 4. Commit used the real dispatcher result and kept the saved sidecar.
       const snapshot = readLiveSnapshot(sessionId);

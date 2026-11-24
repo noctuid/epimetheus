@@ -2,10 +2,14 @@
  * Live-extraction bounded direct-request loop.
  *
  * One extraction block replays a captured, immutable provider-bound context,
- * appends the extraction suffix once, and runs a bounded request/tool-result
- * loop against the local memory dispatcher. The backend never loads extensions
- * or sessions, never reads private parent agent state, and never dispatches a
- * tool outside the memory allowlist.
+ * appends the extraction suffix once, and runs a bounded request loop against
+ * the local memory dispatcher. The model replies with one JSON text batch per
+ * response; the backend parses it, executes the ops in order, and answers with
+ * a feedback user message. That batch is the only carrier: tool calls the model
+ * emits anyway stay in the transcript but are never executed and get no tool
+ * result. The backend never loads extensions or sessions, never reads private
+ * parent agent state, and never dispatches a tool outside the memory
+ * allowlist.
  *
  * The caller supplies the captured context, physical model, an injected
  * `ModelRuntime.streamSimple`-shaped request function, stream options, and the
@@ -20,17 +24,15 @@ import {
   type AssistantMessage,
   type Context,
   isRetryableAssistantError,
-  type JsonValue,
   type Message,
   type Model,
   type ModelsSimpleStreamOptions,
   type StopReason,
-  type ToolResultMessage,
   type Usage,
 } from "@earendil-works/pi-ai";
+import { formatLiveBatchFeedback, type LiveBatchOpResult, parseLiveBatch } from "./batch";
 import type { LiveExtractionCacheComparison, LiveExtractionMetrics } from "./display-types";
 import type { LivePrompt } from "./prompt";
-import { CODEMODE_SCRIPT_TOOL, executeMemoryScript } from "./script-run";
 import type { LiveMemoryToolsDispatcher, LiveToolTextResult } from "./tools";
 import type { LiveToolResult } from "./types";
 import type { LiveWireDebug } from "./wire";
@@ -59,12 +61,6 @@ export const LIVE_ALLOWED_MEMORY_TOOLS = [
   "hindsight_remove_memories",
   "hindsight_finalize_turn",
 ] as const;
-
-/** Tools the loop may dispatch: the memory allowlist plus the script executor. */
-const ALLOWED_TOOL_SET: ReadonlySet<string> = new Set<string>([
-  ...LIVE_ALLOWED_MEMORY_TOOLS,
-  CODEMODE_SCRIPT_TOOL,
-]);
 
 /** Structural stream surface the loop awaits; satisfied by `streamSimple`. */
 export interface LiveRequestStream {
@@ -106,7 +102,7 @@ export interface LiveRequestUsage {
   cacheWrite1h?: number;
 }
 
-/** One model-requested tool call, normalized for accounting. */
+/** One tool call the model emitted, kept for the transcript only. */
 export interface LiveToolCallOutput {
   id: string;
   name: string;
@@ -119,7 +115,7 @@ export interface LiveAssistantOutput {
   toolCalls: LiveToolCallOutput[];
 }
 
-/** One dispatched tool call result, including rejected calls. */
+/** One executed batch op's result row; never produced for stray tool calls. */
 export interface LiveToolCallResult {
   tool_call_id: string;
   name: string;
@@ -147,8 +143,13 @@ export interface LiveRequestRecord {
   /** Outgoing-body facts for prompt-cache diagnosis; absent when unobserved. */
   cacheDebug?: LiveWireDebug;
   cacheComparison?: LiveExtractionCacheComparison;
-  /** Tool results produced for this response's calls, including rejections. */
+  /** One row per executed batch op, including failures. */
   toolResults?: LiveToolCallResult[];
+  /**
+   * Batch operations the response requested (parsed from its text), including
+   * ops a later finalize suppresses. Absent when the parse rejected.
+   */
+  batchOps?: number;
   /** Full normalized assistant response, retained for the caller. */
   response?: AssistantMessage;
 }
@@ -337,20 +338,12 @@ function normalizeAssistantOutput(response: AssistantMessage): LiveAssistantOutp
   return { text, toolCalls };
 }
 
-/** Execution-ordered operation counter; unaffected by the bounded audit window. */
-function lastAuditSeq(tools: LiveMemoryToolsDispatcher): number {
-  const audit = tools.audit();
-  return audit.length === 0 ? 0 : (audit[audit.length - 1]?.seq ?? 0);
-}
-
-function toolCallsOf(response: AssistantMessage): LiveToolCallOutput[] {
-  const calls: LiveToolCallOutput[] = [];
-  for (const block of response.content) {
-    if (block.type === "toolCall") {
-      calls.push({ id: block.id, name: block.name, arguments: block.arguments });
-    }
-  }
-  return calls;
+/**
+ * The exact text a tool result would carry. Per-op feedback forwards this
+ * verbatim so a found or read record reaches the model, not a summary of it.
+ */
+function resultText(result: LiveToolTextResult): string {
+  return result.content.map((block) => block.text).join("\n");
 }
 
 /**
@@ -537,23 +530,24 @@ export class LiveExtractionLoop {
       // Preserve the complete assistant response before adopting anything.
       working.messages.push(response);
 
-      const calls = toolCallsOf(response);
-      // A round with no tool calls or only unavailable-tool calls makes no
-      // progress; the norm is zero such rounds and three total end the run.
-      // A script that executes no memory operation is the same kind of waste.
-      const knownCalls = calls.filter((call) => ALLOWED_TOOL_SET.has(call.name));
-      const auditBefore = lastAuditSeq(this.tools);
-      if (knownCalls.length === 0) {
+      // Tool calls in the response are captured for the transcript but never
+      // executed; they are not a carrier.
+      const responseOutput = normalizeAssistantOutput(response);
+      // The text batch is the only carrier: one JSON object per response.
+      const batch = parseLiveBatch(responseOutput.text);
+      const batchOps = batch.ok ? batch.ops : [];
+      const batchProblems = batch.ok ? [] : batch.problems;
+      // A round makes progress only through a parsed batch; the norm is zero
+      // unproductive rounds and three total end the run. Stray tool calls make
+      // no progress: they are never executed.
+      if (batchOps.length === 0) {
         unproductiveRounds += 1;
         if (unproductiveRounds >= LIVE_MAX_UNPRODUCTIVE_ROUNDS) {
           throw this.fail(
             "protocol",
-            `live extraction had ${unproductiveRounds} rounds without a usable ` +
-              "memory-tool call (no tool calls or only unavailable tools)"
+            `live extraction had ${unproductiveRounds} rounds without a usable memory batch`
           );
         }
-      }
-      if (calls.length === 0) {
         if (corrective >= this.maxCorrectiveReminders) {
           throw this.fail(
             "protocol",
@@ -561,49 +555,43 @@ export class LiveExtractionLoop {
           );
         }
         corrective += 1;
-        working.messages.push(this.userMessage(this.prompt.reprompt));
+        working.messages.push(
+          this.userMessage(this.correctivePrompt(batchProblems, responseOutput.toolCalls.length))
+        );
         continue;
       }
 
-      // One response's failure ledger spans native calls and every script of
-      // that response: the model cannot see a sibling call's result, so a
-      // batched finalize after a failed operation would close the turn blind.
-      // Only a failed known read-only call is safe to ignore; an unknown (e.g.
-      // misspelled) name may have been intended as a mutation. The domain owns
-      // the ledger and rejects a finalize it blocks.
+      // One response's failure ledger spans the batch's ops: the model cannot
+      // see a sibling op's result, so a finalize after a failed operation would
+      // close the turn blind. Only a failed read-only op is safe to ignore; the
+      // domain owns the ledger and rejects a finalize it blocks.
       this.tools.beginResponse();
-      for (const call of calls) {
-        const toolResult = await this.dispatchTool(call);
-        const record = this.records[this.records.length - 1];
+      const record = this.records[this.records.length - 1];
+      const results: LiveBatchOpResult[] = [];
+      for (const [index, op] of batchOps.entries()) {
+        // A failed op does not stop later ops; every outcome is reported back.
+        const outcome = this.tools.execute(op.tool, op.args);
+        const ok = outcome.details.ok === true;
+        const content = resultText(outcome);
+        results.push({ index, op: op.tool, ok, content });
         if (record) {
           record.toolResults ??= [];
           record.toolResults.push({
-            tool_call_id: call.id,
-            name: call.name,
-            ok: toolResult.details.ok === true,
-            content: toolResult.content,
-            ...(toolResult.details !== undefined ? { details: toolResult.details } : {}),
+            tool_call_id: `batch-${requestSeq}.${index}`,
+            name: op.tool,
+            ok,
+            content: outcome.content,
+            ...(outcome.details !== undefined ? { details: outcome.details } : {}),
           });
         }
-        working.messages.push(this.toolResultMessage(call, toolResult));
         // After finalization no further mutation or request is allowed.
         if (this.tools.finalized) break;
       }
-      // A script is one provider call, but a script that touched no memory made
-      // no more progress than an unavailable-tool call. Zero-memory scripts are
-      // allowed (they may just be inspecting) and waste the round.
-      const executedOps = lastAuditSeq(this.tools) - auditBefore;
-      const ranScript = knownCalls.some((call) => call.name === CODEMODE_SCRIPT_TOOL);
-      if (ranScript && !this.tools.finalized && executedOps === 0) {
-        unproductiveRounds += 1;
-        if (unproductiveRounds >= LIVE_MAX_UNPRODUCTIVE_ROUNDS) {
-          throw this.fail(
-            "protocol",
-            `live extraction had ${unproductiveRounds} rounds without a usable memory ` +
-              "operation (no tool calls, only unavailable tools, or scripts that executed nothing)"
-          );
-        }
-      }
+      // The host answers every batch with outcomes and current state, noting
+      // any tool calls it ignored, since those never execute here.
+      working.messages.push(
+        this.userMessage(this.batchFeedback(results, responseOutput.toolCalls.length))
+      );
 
       if (this.tools.finalized) {
         // Recheck the guard/cancellation before adopting the finalized result.
@@ -672,16 +660,22 @@ export class LiveExtractionLoop {
     const failed = response.stopReason === "error" || response.stopReason === "aborted";
     const usage =
       failed && !hasUsageEvidence(response.usage) ? undefined : normalizeUsage(response.usage);
+    const output = normalizeAssistantOutput(response);
+    const batch = parseLiveBatch(output.text);
     const record: LiveRequestRecord = {
       request_seq: seq,
       durationMs,
       ...(ttftMs !== undefined ? { ttftMs } : {}),
       ...(decodeMs !== undefined ? { decodeMs } : {}),
       stopReason: response.stopReason,
-      output: normalizeAssistantOutput(response),
+      output,
       usageReported: usage !== undefined,
       response,
     };
+    // The requested count, known before anything runs: every parsed op is a
+    // requested operation, including one a later finalize suppresses. A
+    // rejected parse executed nothing and has no batch count.
+    if (batch.ok) record.batchOps = batch.ops.length;
     if (response.errorMessage !== undefined) record.errorMessage = response.errorMessage;
     if (usage !== undefined) record.usage = usage;
     if (wire !== undefined) record.cacheDebug = wire;
@@ -734,65 +728,49 @@ export class LiveExtractionLoop {
     }
   }
 
-  private async dispatchTool(call: LiveToolCallOutput): Promise<LiveToolTextResult> {
-    if (!ALLOWED_TOOL_SET.has(call.name)) {
-      // An unknown (e.g. misspelled) name may have been intended as a mutation,
-      // and the model cannot see a sibling's result, so it poisons this
-      // response's ledger like a failed mutation would.
-      this.tools.noteResponseFailure();
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `Error (${call.name}): ${call.name} is not available in this request and ` +
-              "never will be — every such call fails and only wastes the turn. This is " +
-              "memory extraction: call ONLY the Hindsight memory tools by name " +
-              "(hindsight_find_memories, hindsight_read_memories, hindsight_upsert_memories, " +
-              "hindsight_remove_memories, hindsight_finalize_turn) or batch them in a " +
-              "`codemode` script",
-          },
-        ],
-        details: { ok: false, tool: call.name, error: "not available" },
-      };
-    }
-    if (call.name === CODEMODE_SCRIPT_TOOL) {
-      try {
-        const outcome = await executeMemoryScript({
-          toolCallId: call.id,
-          args: call.arguments,
-          tools: this.tools,
-          ...(this.signal ? { signal: this.signal } : {}),
-        });
-        return outcome.result;
-      } catch (error) {
-        // The host codemode executor is unavailable or changed shape: fail the
-        // block loudly instead of silently running a weaker private pipeline.
-        throw this.fail("protocol", `live extraction codemode route failed: ${errorText(error)}`, {
-          cause: error,
-        });
-      }
-    }
-    return this.tools.execute(call.name, call.arguments);
-  }
-
-  private toolResultMessage(
-    call: LiveToolCallOutput,
-    result: LiveToolTextResult
-  ): ToolResultMessage {
-    return {
-      role: "toolResult",
-      toolCallId: call.id,
-      toolName: call.name,
-      content: result.content,
-      details: result.details as unknown as JsonValue,
-      isError: result.details.ok !== true,
-      timestamp: this.now(),
-    };
-  }
-
   private userMessage(text: string): Message {
     return { role: "user", content: [{ type: "text", text }], timestamp: this.now() };
+  }
+
+  /**
+   * Reprompt text plus the rejection feedback for a response that stopped
+   * early. A parse rejection executed nothing, so it answers with the same
+   * rejected/problems/state shape a batch rejection uses: valid-looking
+   * earlier ops were discarded by the whole-batch parse and the model needs to
+   * know that and the current state. Stray tool calls are named too, since they
+   * never run here.
+   */
+  private correctivePrompt(problems: readonly string[], ignoredCalls: number): string {
+    let text = this.prompt.reprompt;
+    if (problems.length > 0) {
+      const feedback = formatLiveBatchFeedback({ problems: [...problems], state: this.state() });
+      text = `${text}\n\n${feedback}`;
+    }
+    if (ignoredCalls > 0) {
+      text = `${text}\n\n${ignoredCalls} tool call(s) ignored — tool calls cannot run in this request; reply with a single JSON batch.`;
+    }
+    return text;
+  }
+
+  /** Host reply to one executed batch, with the dispatcher's current state. */
+  private batchFeedback(results: readonly LiveBatchOpResult[], ignoredCalls: number): string {
+    const feedback = formatLiveBatchFeedback({ results: [...results], state: this.state() });
+    if (ignoredCalls === 0) return feedback;
+    return `${feedback}\n${ignoredCalls} tool call(s) ignored — memory operations must be JSON batch ops.`;
+  }
+
+  /** Staged/removed/finalized summary shared by every host feedback message. */
+  private state(): { staged: number; removed: number; finalized: boolean } {
+    const snapshot = this.tools.snapshot();
+    const { changes } = snapshot;
+    return {
+      // Staged means this turn's created and updated records, matching the
+      // domain's own "staged N memory operation(s)" wording; finalized ops
+      // report the active set's size separately.
+      staged: changes.created.length + changes.updated.length,
+      removed: changes.removed.length,
+      finalized: snapshot.finalized,
+    };
   }
 
   private buildStreamOptions(): ModelsSimpleStreamOptions {

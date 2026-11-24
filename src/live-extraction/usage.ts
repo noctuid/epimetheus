@@ -160,9 +160,6 @@ export function formatCacheComparison(comparison: LiveExtractionCacheComparison)
  */
 /** Disclosure appended when the request did not keep the wire prefix intact. */
 function prefixReuseNote(prefixReuse?: LiveExtractionMetrics["prefixReuse"]): string {
-  if (prefixReuse === "consolidated") {
-    return " · declarations consolidated into the wire prefix (not wire-identical — cache reuse forfeited)";
-  }
   if (prefixReuse === "shortened") {
     return " · shortened prefix (cache miss expected)";
   }
