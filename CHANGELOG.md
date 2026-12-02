@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- `typebox` moved from `dependencies` to `peerDependencies` with a `"*"` range (kept as a dev dependency for local typechecking/tests), so pi's extension loader no longer warns that host-provided extension packages must be peer dependencies at startup (#62).
 - Auto-recall failures surface as TUI warnings instead of console warnings that redraws overwrite; they still inject no memory context and are recorded in the debug log.
 
 ### Compatibility
