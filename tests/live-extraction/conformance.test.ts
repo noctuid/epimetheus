@@ -976,7 +976,7 @@ describe("disk-only display recovery", () => {
         bold: (value: string) => value,
         italic: (value: string) => value,
       }
-    ) as { render(width: number): string[] } | undefined;
+    ) as { render(width: number): readonly string[] } | undefined;
     const rendered = component?.render(80).join("\n") ?? "";
     expect(rendered).toContain("Committed fact 1");
     expect(rendered).toContain("provider exploded");
@@ -1086,7 +1086,7 @@ describe("display recovery with native redo records", () => {
         bold: (value: string) => value,
         italic: (value: string) => value,
       }
-    ) as { render(width: number): string[] } | undefined;
+    ) as { render(width: number): readonly string[] } | undefined;
     const rendered = component?.render(80).join("\n") ?? "";
     expect(rendered).toContain("Committed fact 1");
     expect(rendered).toContain("provider exploded");

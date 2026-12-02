@@ -149,7 +149,6 @@ function scriptedProvider(script: ProviderScript): ProviderStreams {
             transcript as TranscriptContext,
             new Set([model.provider]),
             {
-              includeSystemPrompt: true,
               supportsMidConvoSystemMessages: true,
               supportsAdditionalTools: true,
               supportsToolSearch: false,

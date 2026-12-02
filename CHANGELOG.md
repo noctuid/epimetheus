@@ -21,6 +21,7 @@
 
 ### Compatibility
 
+- Verified against Pi 1.7.0 while keeping 1.5.2 support: TUI `Component.render()` may now return `readonly string[]`, so render wrappers copy the array at the boundary (satisfying both the new readonly and the old mutable contract). Dev dependencies are pinned to 1.7.0; peerDependencies stay `>=1.5.2`.
 - Requires Pi 1.5.2+ (SDK/TUI/pi-ai pins updated): auto-recall skips custom-message runs (they carry no prompt), keybinding hints use the host's injection, and background extraction requests set `disableContinuation` so a replay can never disturb the foreground session's Anthropic message-thread state.
 
 ### Documentation

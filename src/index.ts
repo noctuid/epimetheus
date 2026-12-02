@@ -1068,7 +1068,7 @@ class RecallCollapsedComponent implements Component {
       th.fg("dim", `[${this.details.snippet}]`);
     const box = new Box(1, 1, (t) => th.bg("customMessageBg", t));
     box.addChild(new Text(text, 0, 0));
-    return box.render(width);
+    return [...box.render(width)];
   }
 }
 
@@ -1107,7 +1107,7 @@ class RecallExpandedComponent implements Component {
     box.addChild(new Text(this.details.memories, 0, 0));
     box.addChild(new Text(separator, 0, 0));
 
-    return box.render(width);
+    return [...box.render(width)];
   }
 }
 

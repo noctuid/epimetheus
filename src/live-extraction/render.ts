@@ -356,7 +356,7 @@ class LiveExtractionEntryComponent implements Component {
       this.paused = paused;
       this.box = buildLiveExtractionBox(record, this.expanded, this.theme, paused, this.keyHint);
     }
-    return this.box.render(width);
+    return [...this.box.render(width)];
   }
 
   invalidate(): void {
