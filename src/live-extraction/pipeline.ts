@@ -188,6 +188,12 @@ export interface ProcessLiveQueueOptions {
   onUpdate?: (record: LiveDisplayRecord) => void;
   /** In-memory frozen capture (context + physical model + safe options) per block. */
   getFrozenCapture?: (blockId: string) => LiveFrozenCapture | undefined;
+  /**
+   * Run immediately before an eligible attempt opens, so the runtime can enroll
+   * a new session's selection before the source guard reads it. A failure here
+   * aborts the pass and preserves the queued block for a later retry.
+   */
+  enrollBeforeAttempt?: () => void;
   /** Explicit bounded request/reminder overrides (tests). */
   maxRequests?: number;
   maxCorrectiveReminders?: number;
@@ -1939,6 +1945,10 @@ export async function processLiveQueue(
       }
       return { processed, failed, paused: true, lastError: message };
     }
+    // A blocked target is rechecked below; enroll first so an unset selection
+    // (the state that blocked it as method-changed) is recorded before that
+    // recheck reads it.
+    options.enrollBeforeAttempt?.();
     if (target.status === "blocked" && !(await blockedBlockRecoverable(options, target))) {
       return {
         processed,
@@ -1994,6 +2004,21 @@ export async function processLiveQueue(
     const queue = loadLiveQueue(sessionId);
     const head = headBlock(queue);
     if (!head) break;
+    if (head.status === "failed") {
+      if (!retryAvailable) {
+        return {
+          processed,
+          failed,
+          paused: true,
+          ...(head.error ? { lastError: head.error } : {}),
+        };
+      }
+      retryAvailable = false;
+    }
+    // Enroll before the blocked recheck reads the source selection: an
+    // already-blocked head whose reason is method-changed because the
+    // selection was unset must enroll here or it can never become recoverable.
+    options.enrollBeforeAttempt?.();
     if (head.status === "blocked") {
       // Blocked is not terminal. Recheck its guards; only a still-present
       // blocker pauses the queue.
@@ -2005,17 +2030,6 @@ export async function processLiveQueue(
           ...(head.error ? { lastError: head.error } : {}),
         };
       }
-    }
-    if (head.status === "failed") {
-      if (!retryAvailable) {
-        return {
-          processed,
-          failed,
-          paused: true,
-          ...(head.error ? { lastError: head.error } : {}),
-        };
-      }
-      retryAvailable = false;
     }
     // Resolve this block's operation once, before its attempt opens; every
     // guard and the commit below read this value.

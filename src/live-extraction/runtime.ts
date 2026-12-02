@@ -20,7 +20,11 @@ import type { HindsightClientWrapper } from "../client";
 import type { HindsightConfig } from "../config";
 import { parseSessionFile, type SessionEntry, type SessionHeader } from "../document";
 import { type ExtractionMethod, getDefaultExtractionMethod } from "../extraction/config";
-import { getRecordedExtractionMethodResult, resolveExtractionMethod } from "../extraction/method";
+import {
+  enrollExtractionMethod,
+  getRecordedExtractionMethodResult,
+  resolveExtractionMethod,
+} from "../extraction/method";
 import {
   acquireClaim,
   createExtractionId,
@@ -1422,6 +1426,48 @@ class Runtime implements LiveExtractionRuntime {
       const claim = this.ensureClaim(sessionId);
       if (!claim || !sessionPath) return;
       if (!this.drainPendingBlocks(sessionId, claim)) return;
+      // Enrollment happens only when an attempt is actually eligible, inside
+      // the queue pass: a paused or empty pass never records the default. The
+      // first attempt enrolls before the guard reads the source, so the
+      // selection check judges a real value instead of "unset". An explicit
+      // (valid or malformed) selection is never overwritten. The append is
+      // built from the CURRENT source file, not a cached manager snapshot, and
+      // is skipped entirely when that source cannot be read or belongs to
+      // another session. The write goes through `pi.appendEntry`, so it stays
+      // inside this pass's protected lifecycle: a failed write aborts the pass
+      // and preserves the queued work for a later retry.
+      let warnedInvalidSelection = false;
+      const enrollBeforeAttempt = (): void => {
+        let entries: SessionEntry[];
+        try {
+          const current = parseSessionFile(sessionPath);
+          if (current.header.id !== sessionId) {
+            logLiveExtraction(
+              sessionId,
+              "WARN",
+              "Source session identity changed before enrollment; skipping enrollment"
+            );
+            return;
+          }
+          entries = current.entries;
+        } catch (error) {
+          logLiveExtraction(
+            sessionId,
+            "WARN",
+            `Cannot read saved live source before enrollment: ${errorText(error)}; skipping enrollment`
+          );
+          return;
+        }
+        const enrolled = enrollExtractionMethod(this.pi, entries, this.config);
+        if (enrolled.status === "invalid" && !warnedInvalidSelection) {
+          warnedInvalidSelection = true;
+          logLiveExtraction(
+            sessionId,
+            "WARN",
+            "Recorded extraction method is invalid; saved live work is blocked"
+          );
+        }
+      };
       do {
         this.pending.delete(sessionId);
         const retryFailed = this.manualRetry.has(sessionId);
@@ -1446,6 +1492,7 @@ class Runtime implements LiveExtractionRuntime {
             : {}),
           onUpdate: (record) => this.publishRecord(sessionId, record),
           getFrozenCapture: (blockId) => this.frozenCaptures.get(blockId),
+          enrollBeforeAttempt,
         });
       } while (this.pending.has(sessionId) && !controller.signal.aborted && !this.disposed);
     } catch (error) {

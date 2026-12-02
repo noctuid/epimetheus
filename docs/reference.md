@@ -717,6 +717,8 @@ The producer must persist the marker before exposing the rotated session to inge
 
 Malformed marker payloads or unsupported versions block ingestion with a diagnostic and preserve pending work. Files without a marker retain their existing behavior. See [Source ownership boundary](architecture/ingestion.md#source-ownership-boundary) for how the boundary is applied during ingestion.
 
+If a producer omits custom metadata in the replacement session, the rotated session is a new session to Epimetheus: at its first eligible extraction attempt it enrolls the configured default extraction method, exactly like any other session with no recorded selection. An explicit selection is never overwritten.
+
 ## Memory Fencing
 Recalled memories are injected as a proper `user` or `assistant` role message (configurable via `autoRecallRole`), with the content wrapped in `<hindsight_memories>` fences. The fence and preamble provide additional instructions inside the content. This format is inspired by [Hermes](https://github.com/nousresearch/hermes-agent).
 
