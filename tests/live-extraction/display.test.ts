@@ -508,8 +508,12 @@ describe("live-extraction block", () => {
       { ...renderHints, expanded: false },
       styledTheme
     )!;
+    // Size the viewport to the fixture's real attempt path: a nested TMPDIR
+    // can push the link line past 200 columns, and wrapping would test the
+    // wrapper instead of the layout.
+    const viewport = Math.max(200, visibleWidth(`Attempt: ${attemptPath}`) + 16);
     const lines = component
-      .render(200)
+      .render(viewport)
       .map((line) => line.trim())
       .filter(Boolean);
     // Provider totals, cache-inclusive: input 100 + cache write 5 + cache read 10;
