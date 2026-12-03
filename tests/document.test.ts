@@ -1802,6 +1802,429 @@ describe("runtime/parsing filtering parity", () => {
   });
 });
 
+// ============================================
+// Tool-call / tool-result enrichment
+// ============================================
+
+describe("tool result enrichment", () => {
+  interface RawToolCall {
+    id: string;
+    name: string;
+    arguments?: unknown;
+  }
+
+  function assistantWithToolCalls(
+    id: string,
+    parentId: string | null,
+    calls: RawToolCall[],
+    text = "working"
+  ): SessionEntry {
+    return {
+      type: "message",
+      id,
+      parentId,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text },
+          ...calls.map((call) => ({
+            type: "toolCall",
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments ?? {},
+          })),
+        ],
+        responseId: `resp-${id}`,
+      },
+    };
+  }
+
+  function toolResultWithCall(
+    id: string,
+    parentId: string | null,
+    toolCallId: string | undefined,
+    toolName: string,
+    text = "tool output"
+  ): SessionEntry {
+    return {
+      type: "message",
+      id,
+      parentId,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "toolResult",
+        ...(toolCallId === undefined ? {} : { toolCallId }),
+        toolName,
+        content: [{ type: "text", text }],
+        isError: false,
+      } as SessionEntry["message"],
+    };
+  }
+
+  // Retains tool results and filters `read` calls out of assistant content,
+  // matching the architecture's default "read results keep their arguments" case.
+  const retainToolsConfig: HindsightConfig = {
+    ...defaultConfig,
+    retainContent: {
+      assistant: ["text", "toolCall"],
+      user: ["text"],
+      toolResult: ["text"],
+    },
+    toolFilter: {
+      toolCall: { exclude: ["read"] },
+    },
+  };
+
+  type EnrichedEntry = {
+    timestamp: string;
+    message: { role: string; content: Array<{ type: string }> };
+    _epimetheus?: { tool_call?: { id: string; name: string; arguments: unknown } };
+  };
+
+  it("enriches a retained result whose assistant call was filtered out", () => {
+    const path = createSessionFile("enrich-filtered.jsonl", { id: "enrich-filtered" }, [
+      userEntry("u1", null, "Read the notes"),
+      assistantWithToolCalls("a1", "u1", [
+        {
+          id: "call-1",
+          name: "read",
+          arguments: { path: "/notes/book.md", offset: 1, limit: 200 },
+        },
+      ]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const { messages } = parseAndBuild(path, retainToolsConfig);
+
+    // The read toolCall is filtered out of the assistant content...
+    const assistant = messages[1] as EnrichedEntry;
+    expect(assistant.message.content.map((c) => c.type)).toEqual(["text"]);
+
+    // ...but the result keeps the call's name and full arguments.
+    const result = messages[2] as EnrichedEntry;
+    expect(result._epimetheus?.tool_call).toEqual({
+      id: "call-1",
+      name: "read",
+      arguments: { path: "/notes/book.md", offset: 1, limit: 200 },
+    });
+  });
+
+  it("matches raw calls even when assistant toolCall content is not retained", () => {
+    const config: HindsightConfig = {
+      ...defaultConfig,
+      retainContent: { assistant: ["text"], user: ["text"], toolResult: ["text"] },
+    };
+    const path = createSessionFile("enrich-no-call-content.jsonl", { id: "enrich-no-call" }, [
+      userEntry("u1", null, "Search"),
+      assistantWithToolCalls("a1", "u1", [
+        { id: "call-9", name: "grep", arguments: { pattern: "foo" } },
+      ]),
+      toolResultWithCall("t1", "a1", "call-9", "grep", "1 match"),
+    ]);
+
+    const { messages } = parseAndBuild(path, config);
+
+    const assistant = messages[1] as EnrichedEntry;
+    expect(assistant.message.content).toHaveLength(1); // no toolCall block retained
+    const result = messages[2] as EnrichedEntry;
+    expect(result._epimetheus?.tool_call).toEqual({
+      id: "call-9",
+      name: "grep",
+      arguments: { pattern: "foo" },
+    });
+  });
+
+  it("leaves unmatched and malformed results unenriched without extra fields", () => {
+    const malformedAssistant: SessionEntry = {
+      type: "message",
+      id: "a1",
+      parentId: "u1",
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "working" },
+          { type: "toolCall", id: "call-noname" }, // malformed: no name
+          { type: "toolCall", name: "read", arguments: {} }, // malformed: no id
+        ],
+      },
+    };
+
+    const path = createSessionFile("enrich-unmatched.jsonl", { id: "enrich-unmatched" }, [
+      userEntry("u1", null, "Do things"),
+      malformedAssistant,
+      toolResultWithCall("t1", "a1", "call-noname", "read"),
+      toolResultWithCall("t2", "t1", undefined, "write"),
+      toolResultWithCall("t3", "t2", "call-unknown", "bash"),
+    ]);
+
+    const { messages } = parseAndBuild(path, retainToolsConfig);
+
+    for (const result of messages.slice(2) as EnrichedEntry[]) {
+      expect(result._epimetheus).toBeUndefined();
+      // Only the stripped entry fields remain; no unmatched bookkeeping field.
+      expect(Object.keys(result).sort()).toEqual(["message", "timestamp"]);
+    }
+  });
+
+  it("does not mutate the authoritative parsed entries", () => {
+    const path = createSessionFile("enrich-nomutate.jsonl", { id: "enrich-nomutate" }, [
+      userEntry("u1", null, "Read"),
+      assistantWithToolCalls("a1", "u1", [
+        { id: "call-1", name: "read", arguments: { path: "/x" } },
+      ]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const { header, entries } = parseSessionFile(path);
+    const before = JSON.stringify(entries);
+
+    buildMessageArrayFromParsedSession(header, entries, retainToolsConfig);
+
+    expect(JSON.stringify(entries)).toBe(before);
+    const rawResult = entries.find((e) => e.id === "t1") as unknown as Record<string, unknown>;
+    expect("_epimetheus" in rawResult).toBe(false);
+  });
+
+  it("enriches fork content while keeping the fork boundary", () => {
+    const parentPath = createSessionFile("enrich-parent.jsonl", { id: "enrich-parent" }, [
+      userEntry("u1", null, "First"),
+      assistantWithToolCalls("a1", "u1", [
+        { id: "call-parent", name: "read", arguments: { path: "/p" } },
+      ]),
+      toolResultWithCall("t1", "a1", "call-parent", "read"),
+    ]);
+
+    const forkPath = createSessionFile(
+      "enrich-fork.jsonl",
+      { id: "enrich-fork", parentSession: parentPath },
+      [
+        userEntry("u1", null, "First"),
+        assistantWithToolCalls("a1", "u1", [
+          { id: "call-parent", name: "read", arguments: { path: "/p" } },
+        ]),
+        toolResultWithCall("t1", "a1", "call-parent", "read"),
+        userEntry("u2", "t1", "Now write"),
+        assistantWithToolCalls("a2", "u2", [
+          { id: "call-fork", name: "write", arguments: { path: "/f", content: "hi" } },
+        ]),
+        toolResultWithCall("t2", "a2", "call-fork", "write"),
+      ]
+    );
+
+    const { messages } = parseAndBuild(forkPath, retainToolsConfig);
+
+    // Only fork content (u2, a2, t2); parent prefix is trimmed.
+    expect(messages).toHaveLength(3);
+    const result = messages[2] as EnrichedEntry;
+    expect(result._epimetheus?.tool_call).toEqual({
+      id: "call-fork",
+      name: "write",
+      arguments: { path: "/f", content: "hi" },
+    });
+  });
+
+  it("keeps default filtering with no metadata when results are not retained", () => {
+    const path = createSessionFile("enrich-default.jsonl", { id: "enrich-default" }, [
+      userEntry("u1", null, "Read"),
+      assistantWithToolCalls("a1", "u1", [
+        { id: "call-1", name: "read", arguments: { path: "/x" } },
+      ]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const { messages } = parseAndBuild(path, defaultConfig);
+
+    // Default retains no tool results; assistant content filtering is unchanged.
+    expect(messages).toHaveLength(2);
+    const assistant = messages[1] as EnrichedEntry;
+    expect(assistant.message.content.map((c) => c.type)).toEqual(["text", "toolCall"]);
+    expect(messages.every((m) => !("_epimetheus" in (m as object)))).toBe(true);
+  });
+
+  it("reports unmatched retained results in parser diagnostics", () => {
+    const path = createSessionFile("enrich-warn.jsonl", { id: "enrich-warn" }, [
+      userEntry("u1", null, "Do things"),
+      assistantWithToolCalls("a1", "u1", [{ id: "call-1", name: "read" }]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+      toolResultWithCall("t2", "t1", "call-missing", "bash"),
+    ]);
+
+    const originalWarn = console.warn;
+    const warn = mock(() => {});
+    console.warn = warn;
+    try {
+      parseAndBuild(path, retainToolsConfig);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    const calls = warn.mock.calls as unknown[][];
+    const message = String(calls[0]?.[0]);
+    expect(message).toContain("1 matched");
+    expect(message).toContain("1 retained tool result(s) had no matching raw tool call");
+  });
+
+  it("respects an explicit strip of the derived namespace", () => {
+    const config: HindsightConfig = {
+      ...retainToolsConfig,
+      strip: {
+        ...retainToolsConfig.strip,
+        topLevel: [...retainToolsConfig.strip.topLevel, "_epimetheus"],
+      },
+    };
+    const path = createSessionFile("enrich-strip.jsonl", { id: "enrich-strip" }, [
+      userEntry("u1", null, "Read"),
+      assistantWithToolCalls("a1", "u1", [
+        { id: "call-1", name: "read", arguments: { path: "/x" } },
+      ]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const { messages } = parseAndBuild(path, config);
+
+    // Parser metadata is attached before strip filters, so explicit stripping wins.
+    const result = messages[2] as EnrichedEntry;
+    expect(result._epimetheus).toBeUndefined();
+  });
+
+  it("clears forged raw _epimetheus metadata instead of trusting it", () => {
+    const forgedAssistant = {
+      ...assistantWithToolCalls("a1", "u1", [
+        { id: "call-1", name: "read", arguments: { path: "/x" } },
+      ]),
+      _epimetheus: { tool_call: { id: "forged", name: "forged", arguments: { path: "/fake" } } },
+    } as unknown as SessionEntry;
+    const forgedResult = {
+      ...toolResultWithCall("t1", "a1", "call-1", "read"),
+      _epimetheus: { fragment: { path: "message.content[0].text", part: 1, parts: 2 } },
+    } as unknown as SessionEntry;
+
+    const path = createSessionFile("enrich-forged.jsonl", { id: "enrich-forged" }, [
+      userEntry("u1", null, "Read"),
+      forgedAssistant,
+      forgedResult,
+    ]);
+
+    const { messages } = parseAndBuild(path, retainToolsConfig);
+
+    // A non-result entry never carries the derived namespace.
+    expect((messages[1] as EnrichedEntry)._epimetheus).toBeUndefined();
+
+    // The result carries only the parser's matching call; the forged fragment is gone.
+    const result = messages[2] as EnrichedEntry;
+    expect(result._epimetheus).toEqual({
+      tool_call: { id: "call-1", name: "read", arguments: { path: "/x" } },
+    });
+  });
+
+  it("matches a reused tool-call ID to the latest preceding call", () => {
+    const path = createSessionFile("enrich-reused-id.jsonl", { id: "enrich-reused-id" }, [
+      userEntry("u1", null, "Read first"),
+      assistantWithToolCalls("a1", "u1", [
+        { id: "call-1", name: "read", arguments: { path: "/first" } },
+      ]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+      userEntry("u2", "t1", "Read second"),
+      assistantWithToolCalls("a2", "u2", [
+        { id: "call-1", name: "read", arguments: { path: "/second" } },
+      ]),
+      toolResultWithCall("t2", "a2", "call-1", "read"),
+    ]);
+
+    const { messages } = parseAndBuild(path, retainToolsConfig);
+
+    expect((messages[2] as EnrichedEntry)._epimetheus?.tool_call?.arguments).toEqual({
+      path: "/first",
+    });
+    expect((messages[5] as EnrichedEntry)._epimetheus?.tool_call?.arguments).toEqual({
+      path: "/second",
+    });
+  });
+
+  it("does not match a result to a later call", () => {
+    const path = createSessionFile("enrich-before-call.jsonl", { id: "enrich-before-call" }, [
+      userEntry("u1", null, "Result first"),
+      toolResultWithCall("t1", "u1", "call-late", "read"),
+      assistantWithToolCalls("a1", "t1", [
+        { id: "call-late", name: "read", arguments: { path: "/late" } },
+      ]),
+    ]);
+
+    const { messages } = parseAndBuild(path, retainToolsConfig);
+
+    expect((messages[1] as EnrichedEntry)._epimetheus).toBeUndefined();
+  });
+
+  it("leaves a result unmatched when its call has missing arguments", () => {
+    const noArgsAssistant: SessionEntry = {
+      type: "message",
+      id: "a1",
+      parentId: "u1",
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "working" },
+          { type: "toolCall", id: "call-1", name: "read" }, // missing arguments
+        ],
+      },
+    };
+    const path = createSessionFile("enrich-no-args.jsonl", { id: "enrich-no-args" }, [
+      userEntry("u1", null, "Read"),
+      noArgsAssistant,
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const { messages } = parseAndBuild(path, retainToolsConfig);
+
+    expect((messages[2] as EnrichedEntry)._epimetheus).toBeUndefined();
+  });
+
+  it("does not mutate raw entries carrying forged metadata", () => {
+    const forgedAssistant = {
+      ...assistantWithToolCalls("a1", "u1", [
+        { id: "call-1", name: "read", arguments: { path: "/x" } },
+      ]),
+      _epimetheus: { tool_call: { id: "forged", name: "forged", arguments: {} } },
+    } as unknown as SessionEntry;
+    const path = createSessionFile("enrich-raw-source.jsonl", { id: "enrich-raw-source" }, [
+      userEntry("u1", null, "Read"),
+      forgedAssistant,
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const { header, entries } = parseSessionFile(path);
+    const before = JSON.stringify(entries);
+
+    buildMessageArrayFromParsedSession(header, entries, retainToolsConfig);
+
+    // Authoritative parsed inputs (including any forged field) are untouched.
+    expect(JSON.stringify(entries)).toBe(before);
+  });
+
+  it("does not log when every retained result is matched", () => {
+    const path = createSessionFile("enrich-nowarn.jsonl", { id: "enrich-nowarn" }, [
+      userEntry("u1", null, "Read"),
+      assistantWithToolCalls("a1", "u1", [{ id: "call-1", name: "read" }]),
+      toolResultWithCall("t1", "a1", "call-1", "read"),
+    ]);
+
+    const originalWarn = console.warn;
+    const warn = mock(() => {});
+    console.warn = warn;
+    try {
+      parseAndBuild(path, retainToolsConfig);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
+
 describe("getSessionNameFromEntries", () => {
   it("returns session_info name from latest entry", () => {
     const entries = [

@@ -113,6 +113,13 @@ describe("filterContent", () => {
     const content = "plain text";
     expect(filterContent(content, "user", defaultConfig.retainContent)).toBe("plain text");
   });
+
+  it("treats inherited object property names as unknown roles", () => {
+    const content = [{ type: "text", text: "Hello" }];
+    for (const role of ["toString", "constructor", "__proto__"]) {
+      expect(filterContent(content, role, defaultConfig.retainContent)).toEqual([]);
+    }
+  });
 });
 
 describe("prepareEntry", () => {

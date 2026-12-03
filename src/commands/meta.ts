@@ -68,6 +68,7 @@ async function enableRetention(
   if (sessionId && sessionPath) {
     await parseAndUpsertSession(sessionPath, sessionId, config, client, ctx, ctx.signal, {
       requirePending: false,
+      metadataWriter: pi,
     });
   } else {
     ctx.ui.notify("Session file not found — could not parse and upsert", "warning");

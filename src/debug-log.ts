@@ -36,7 +36,6 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { LOG_PREFIX } from "./constants";
 
 export const DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024;
 export const DEBUG_LOG_BACKUP_COUNT = 2;
@@ -196,4 +195,4 @@ export function debugError(...args: unknown[]): void {
 }
 
 /** Export the resolved path for diagnostics and tests. */
-export { getDebugLogPath, LOG_PREFIX };
+export { getDebugLogPath };

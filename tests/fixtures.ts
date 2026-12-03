@@ -91,6 +91,8 @@ export const testConfig: HindsightConfig = {
   statusHealthy: "🧠",
   retainSessionsByDefault: true,
   requireExtraContextBeforeFlush: false,
+  extractionPause: false,
+  shortenedPrefixFraction: 0.3,
   statusUnhealthy: "🤯",
   debug: false,
   autoFlushSessionOn: ["switch", "fork", "reload"],
@@ -344,6 +346,8 @@ export function setupTempAgentDir(label: string): string {
  * Removed project-name env vars are still listed so tests can verify they are ignored.
  */
 export const HINDSIGHT_ENV_KEYS = [
+  "EPIMETHEUS_DEFAULT_EXTRACTION_METHOD",
+  "PI_HINDSIGHT_DEFAULT_EXTRACTION_METHOD",
   "EPIMETHEUS_ENABLED",
   "PI_HINDSIGHT_ENABLED",
   "HINDSIGHT_API_URL",
@@ -412,6 +416,8 @@ export const HINDSIGHT_ENV_KEYS = [
   "PI_HINDSIGHT_RETAIN_SESSIONS_BY_DEFAULT",
   "EPIMETHEUS_REQUIRE_EXTRA_CONTEXT_BEFORE_FLUSH",
   "PI_HINDSIGHT_REQUIRE_EXTRA_CONTEXT_BEFORE_FLUSH",
+  "EPIMETHEUS_EXTRACTION_PAUSE",
+  "PI_HINDSIGHT_EXTRACTION_PAUSE",
   "EPIMETHEUS_DEBUG",
   "PI_HINDSIGHT_DEBUG",
   "EPIMETHEUS_PROJECT_NAME",
@@ -597,7 +603,28 @@ export class MockPiBuilder {
       },
       setActiveToolsCalls: state.setActiveToolsCalls,
       on: mock((event: string, handler: (...args: unknown[]) => unknown) => {
-        this.handlers.set(event, handler);
+        const previous = this.handlers.get(event);
+        if (!previous) {
+          this.handlers.set(event, handler);
+          return;
+        }
+        // Pi retains every handler; observers must not replace startup or UI hooks.
+        this.handlers.set(event, async (...args: unknown[]) => {
+          const previousResult = await previous(...args);
+          let nextArgs = args;
+          if (
+            (event === "context" || event === "context_with_system") &&
+            args[0] !== null &&
+            typeof args[0] === "object" &&
+            previousResult !== null &&
+            typeof previousResult === "object" &&
+            "messages" in previousResult
+          ) {
+            nextArgs = [{ ...args[0], messages: previousResult.messages }, ...args.slice(1)];
+          }
+          const nextResult = await handler(...nextArgs);
+          return nextResult === undefined ? previousResult : nextResult;
+        });
       }),
       registerTool: mock((tool: unknown) => {
         this.tools.push(

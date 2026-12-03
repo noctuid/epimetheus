@@ -8,51 +8,63 @@ A pi extension for [Hindsight](https://hindsight.vectorize.io/) AI memory.
 
 Status: I would call this beta level software, though I am using it daily and am focusing on stability and am trying to avoid breaking changes unless necessary (though still reserve the right to make them and recommend locking your version to a tag). Please report any issues.
 
+The main unique thing about this extension is that the number one priority is accuracy/quality, which has led to me, for example, replacing Hindsight's extraction method with [my own](#experimental-live-extraction). If you have a basic memory use case, I do not recommend this extension: use Hindsight's official pi extension. The goal is very advanced usage. I am also moving in the direction of giving the main agent as much control as possible since that means the memory system automatically improves as models improve. This will mean more custom behavior and potentially less reliance on Hindsight.
+
 If you want to skip ahead and just try it without background information, see [Quickstart](#quickstart).
 
 # Immediate Roadmap
+- Solid custom extraction
 - Slash command to sync bank configs from disk for agent or manual editing - Almost done
 - Basic setup wizard and then agent-driven setup for more personalized/advanced configuration (make an issue if you are interested in testing once this is available or have any feedback)
-- I have some more ideas for potential client-side improvements for extraction quality, though I think more changes are needed in hindsight proper
 - More advanced/experimental functionality - background reflection, automatic injection of mental models (right now can do manually with prompts), parallel memory support agents, and other strange ideas I want to test that may or may not be useful
 
 # Table of Contents
-- [Why Hindsight?](#why-hindsight)
+- [Why Hindsight? (and why not)](#why-hindsight-and-why-not)
 - [Extension Key Features](#extension-key-features)
   - [Retain Memories](#retain-memories)
   - [Auto-Recall Memories](#auto-recall-memories)
   - [Reflect](#reflect)
 - [Philosophy](#philosophy)
+- [Experimental Live Extraction](#experimental-live-extraction)
+- [Historical Extraction (Planned)](#historical-extraction-planned)
 - [Quickstart](#quickstart)
 - [Configuration](#configuration)
   - [Example Configuration](#example-configuration)
 - [Project-local Settings](#project-local-settings)
 - [Recommended User Best Practices](#recommended-user-best-practices)
+  - [Initially](#initially)
+  - [Later](#later)
 - [Caveats](#caveats)
 - [FAQ](#faq)
 
-See [Reference](docs/reference.md) for detailed configuration, tools, commands, and operational details.
-See [Architecture](docs/architecture/ingestion.md) and [Config Architecture](docs/architecture/config.md) for implementation design notes.
-See [Comparison](docs/comparison.md) for how this plugin compares to others and the design decisions behind it.
+Detailed documentation lives in [docs/](docs/):
+- [Reference](docs/reference.md) — every setting, tools, slash commands, [auto-flush events](docs/reference.md#auto-flush-events), [flush cost and reconsolidation](docs/reference.md#flush-cost-and-reconsolidation), [auto-recall settings](docs/reference.md#auto-recall-settings), [observation scopes](docs/reference.md#observationscopes), [session rotation marker](docs/reference.md#session-rotation-marker), and operational details.
+- [Architecture](docs/architecture/ingestion.md), [Config Architecture](docs/architecture/config.md), and [Live Extraction Architecture](docs/architecture/live-extraction.md) for implementation design notes.
+- [Historical Extraction guide](docs/architecture/historical-extraction.md) for the planned non-live method.
+- [Comparison](docs/comparison.md) for how this plugin compares to others and the design decisions behind it.
 
-# Why Hindsight?
+# Why Hindsight? (and why not)
 Memory systems are still nowhere near perfect. If something better comes along I will switch, but in the never-ending sea of new memory systems, I think hindsight continues to stand out for the following reasons:
 
 - Versatile, can support a wide variety of use cases (both simple and very complex)
 - Primarily automatic and can be useful with only a few tools or even 0 tools (53 mcp tools is not something a memory system should brag about)
-- By far the most scalable memory system
-  - [Hindsight is #1 on BEAM](https://hindsight.vectorize.io/blog/2026/04/02/beam-sota) (kind of–I have seen a closed source memory system with higher benchmarks, but I'm not aware of anything directly comparable to Hindsight that's better); even newer memory systems often (and sometimes intentionally) do not report their BEAM results or their 10M token BEAM results
+- Scalability
+  - [Hindsight was #1 on BEAM](https://hindsight.vectorize.io/blog/2026/04/02/beam-sota) (kind of–I have seen multiple memory systems with higher benchmarks, but I'm not aware of anything open-source and directly comparable to Hindsight that's better); even newer memory systems often (and sometimes intentionally) do not report their BEAM results or their 10M token BEAM results
   - See also [How Hindsight Scales](https://hindsight.vectorize.io/blog/2026/05/08/how-hindsight-scales)
-- Recall is very fast, 0 cost, and surfaces relevant/useful information
+  - Caveat: memory benchmarking today does not really reflect how well memory systems work in reality
+- Recall is very fast, 0 monetary cost, and surfaces relevant/useful information
 - You can use reflect to synthesize information/answers based on memories with an LLM
 - Hindsight is not just raw recall. The hierarchical layering makes a lot of sense:
   - Observations consolidate on top of raw memories, deduplicate and correct over time, and grow at a slower rate than raw memories
   - Mental models (cached reflections) can then be built and incrementally updated on top of these as synthesized information about topics or answers to questions
   - Mental models can then be seeded at session start or strategically
   - For recall, Hindsight can also return the original chunk the memory was extracted from if needed. The full original document and chunks remain available.
-- The author is fairly responsive and clearly cares about improving hindsight
 
 There are still tradeoffs, which I'm also trying to address as much as can be on the client side in this extension.
+
+Why *not* Hindsight?
+- Chunked extraction has fundamental flaws, and memory extraction quality is poor. See [this issue](https://github.com/hindsightai/hindsight/issues/2551#issuecomment-7308610885) and the many others linked in it or related to it. When a model only gets a small chunk of a conversation, it inevitably does not have the full necessary context to understand everything the main agent did. Despite every improvement Hindsight made here and me doing everything I could on the client side to provide extra context, this resulted in a massive amount of incorrect or misattributed memories. At the very least, some memories will be left unrecorded due to ambiguity or will be missing information that could have easily been recorded by the main agent. Consider a paper split into many chunks: the author list or introductory information needed to understand the rest is not available to later chunks. You can look at the linked github issue if you want more examples, but many sessions will have issues (and especially anything involving prose like papers, books, articles, transcripts, etc.). A basic change like allowing access to immediately surrounding chunks does basically nothing to address this problem; any real workaround requires a *dramatically* more complex implementation. Luckily, Hindsight allows memory import, which means we can implement custom [extraction methods](#experimental-live-extraction) ourselves.
+- Similarly, consolidation is also separated from the context of the main session. Running consolidation on extracted atomic facts is inevitably lossy. It does still give impressive results, unlike Hindsight's extraction, but the main agent is in a much better position to reflect on a session and derive insights/observations.
 
 # Extension Key Features
 Ambient and manual retain/recall are enabled by default, and automatic behavior and individual tools can be disabled independently.
@@ -61,9 +73,10 @@ Other key capabilities:
 - Disk-backed automatic retention and past-session ingestion
 - Auto-recall with ephemeral injection or optional persisted display
 - Manual reflect tool for synthesized answers and mental-model workflows
-- Project/user/session-scoped memory through tags, observation scopes, tag filters, and tag groups
+- Project/user/session-scoped memory through tags, observation scopes (including tag globs like `topic:*` that group each memory by the labels it was given), tag filters, and tag groups
 - Project-local `projectName` overrides when the derived project identity is not the one you want
 - Configurable content stripping, tool filtering, and extra-context flush guarding
+- Custom memory extraction
 
 See [Comparison with Other Implementations](docs/comparison.md) and [Design Decisions](docs/comparison.md#design-decisions) for more information on what differentiates this plugin.
 
@@ -106,6 +119,39 @@ Additionally:
 - Provides automatic tags: session id, parent session id, cwd, basedir (cwd basename), project (derived per session), store method (tool or auto), and any configured tags like `harness:pi` (default)
 - Allows choosing what content to retain and stripping unnecessary fields to reduce tokens/cost
 
+# Experimental Live Extraction
+
+Disclaimer: This method is experimental and not recommended unless you know exactly what you're doing. It is very tied to my personal setup: cache hits may not work for providers other NeuralWatt that require some sort of correlation ID. It also uses a lot of hacks related to getting cache hits and working around me not being able to use `additional_tools` (e.g. the JSON memory-batch extraction carrier).
+
+Most memory systems still extract inaccurate or incomplete memories: facts may be misattributed, duplicated, stripped of necessary source context, or mistaken for claims about the user when they came from fiction, satire, quotations, or external material.
+
+Live extraction exists because nothing I tried client-side could make up for the deficiencies in Hindsight's chunked extraction. Running small models on isolated chunks inevitably results in incorrect or missed memories because chunks are ambiguous. I initially tried to design a hybrid system where models run in parallel on chunks but could only finalize once all previous chunks had finished. They each could ask a coordinator questions, and the coordinator could look at other chunks memories or query extractors to resolve those questions. It became insanely complex, and I abandoned the idea.
+
+Splitting related content in to arbitrary subsections makes 0 sense. Imagine trying to understand a paper or book by cutting it up and passing it to a dozen humans who can't see any of the other parts. I cannot see any real benefit of parallelism. It certainly does not save on cost when extraction results are so bad you need to reingest everything or try to run agents to correct memories. Parallelism is also provider dependent, and even if you can run many models in parallel, faster extraction is not a real benefit. For old documents, you could just run extraction overnight. For new sessions, memories aren't needed right away, and live extraction should still be able to keep up.
+
+From a quality perspective, it makes much more sense to have the main agent handle memory extraction. There is no room for ambiguity. The main agent always has all the context. Ambiguity can *only* exist if there was ambiguity in the original session; there can't normally be new mistakes. The main model is better positioned to decide what is relevant to save and to know what has already been saved vs. what is new information. This also dramatically reduces complexity: we don't need to consider branches or transcript manipulation or anything like that.
+
+There are of course downsides, but they can mostly be mitigated:
+- Having the agent simultaneously manage a task and memory storage is a distraction that also unnecessarily bloats context, BUT we can just run extraction in a background, non-blocking way so that the primary session/task is unaffected.
+- The main model is likely a more expensive one, BUT we can use the existing prefix for a 100% cache read at the time of extraction. I will not claim that it is faster or cheaper, but in some cases it can be cheaper (e.g. your main model is deepseek flash and you would have extracted with deepseek 4 flash anyway), and the massive improvement in quality offsets any extra cost for me.
+- Performance will degrade at a higher context, BUT that's also the case for the main session. Managing context correctly in the main session means this won't be an issue.
+- An alternative method for extracting old sessions or actual documents is still needed (though I think a single agent method still makes more sense for this than parallel processing)
+- Hindsight cannot implement something like this externally. To get cache hits, this *has* to be done at the client level in a harness customizable enough to allow it like pi.
+
+`main-agent-live` is the implemented experimental custom extraction method. Instead of extracting server-side, it continues the main agent's own conversation in the background with extraction instructions, reusing the frozen foreground model, system/tool context, and settings (there is no separate extractor model to configure). Each settled run becomes one unsplit chunk in a durable serial queue, and all branches are kept. It is opt-in.
+
+Select it with `/hindsight extraction-method main-agent-live`, or set `defaultExtractionMethod` for unselected sessions. Extraction and flushing are separate: memories are recorded for every settled run locally, while a flush replaces the whole session document and rebuilds its observations, so flush rarely and deliberately. See:
+
+- [Experimental Live Extraction Settings](docs/reference.md#experimental-live-extraction-settings) — settings, selection behavior, queue and publishing (including the lazy completion barrier)
+- [Flush Cost and Reconsolidation](docs/reference.md#flush-cost-and-reconsolidation) — retain vs custom-extraction flush costs, Memory Defense and webhook caveats, reingest guidance
+- [Invalidation](docs/reference.md#invalidation) — poisoned-session recovery after `/tree`-back; the open-question policy lives under [Historical Extraction Settings](docs/reference.md#historical-extraction-settings)
+- [Live Extraction Architecture](docs/architecture/live-extraction.md) — artifacts, review files, prepared-prefix replay, and recovery
+
+# Historical Extraction (Planned)
+Extracting memories from **old sessions that never ran live extraction**—including sessions whose original main model is no longer available—is a planned non-live method. It is **not implemented** and has no selector value: nothing in this section runs today.
+
+See the [Historical Extraction guide](docs/architecture/historical-extraction.md) for the planned design, its differences from live extraction, and open policy.
+
 # Quickstart
 It is recommended to install the extension through npm to get a stable version and to pin to a specific tag. When updating it is recommend to check (or have your agent check) the changelog for any breaking changes.
 
@@ -117,7 +163,7 @@ If you really need to a test a newer commit before a tag is published, you can i
 
 It is recommended to use the latest version of hindsight, and this extension enforces a minimum version (will get an error if not met).
 
-This extension requires **Pi 0.80.5 or newer**. On older Pi versions, epimetheus runs in a restricted mode: legacy persisted recall entries are still filtered from the LLM context and rendered, but it warns, and all other functionality is disabled. See [Auto-Recall Settings](docs/reference.md#auto-recall-settings) for how `autoRecallPersist` behaves on supported vs. older Pi.
+The current development version requires **Pi 1.5.2 or newer**, including its transcript-backed system/tool APIs. The released `0.7.0` version requires Pi 0.80.5+. Legacy persisted recall history is still filtered and rendered; see [Auto-Recall Settings](docs/reference.md#auto-recall-settings).
 
 If you want to run hindsight on your own server or using [hindsight cloud](https://ui.hindsight.vectorize.io/signup), ignore the hindsight-embed commands. `uvx` is the only needed dependency if you don't plan on running it with docker or on a separate server.
 
@@ -157,7 +203,7 @@ HINDSIGHT_API_LLM_MAX_CONCURRENT=5
 
 # can pick faster/cheaper model for lower latency
 HINDSIGHT_API_REFLECT_LLM_MODEL=<model>
-# increase if you want to prevent splitting larger messages between chunks (see user recommendations below for more info)
+# increase if you want to prevent splitting larger messages between chunks (see Recommended User Best Practices below for more info)
 HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE=<size>
 # hindsight has many other configuration variables, see the documentation for all of them
 ```
@@ -198,7 +244,7 @@ Configuration is stored in `<getAgentDir()>/epimetheus/config.json` or `config.j
   // recall request timeout in ms for auto-recall and the hindsight_recall tool (default: 10000);
   // increase if recall regularly times out on large memory banks or in VMs with constrained resources
   // "recallTimeoutMs": 30000,
-  // required; see observationScopes section in docs/reference.md for details
+  // see observationScopes in docs/reference.md (globs like "topic:*" group each memory by its labels)
   "observationScopes": [
     ["user:<me>"],  // global observations across all your sessions
     // [], // global observations across all your sessions, the option above is recommended instead (some other text you tag every memory with) because it allows using the same recall filter settings regardless of whether you want to auto-recall raw memories or observations
@@ -213,6 +259,9 @@ Configuration is stored in `<getAgentDir()>/epimetheus/config.json` or `config.j
   // require extra context to be set before flushing prevents accidental retention
   // of fiction or content not about the user that could be misclassified by extraction
   // "requireExtraContextBeforeFlush": true,
+  // NOTE for custom extraction (live/historical): every flush replaces the session document and rebuilds its observations, even for tag/entity/scope-only changes, so flush rarely (ideally manually at a natural end) and never incrementally with live extraction. See Flush Cost and Reconsolidation in docs/reference.md. (Retain-method flushes are delta upserts and are cheap.)
+  // Silence the once-per-session warning that an automatic live flush replaces the document.
+  // "suppressAutoFlushCostWarning": true,
 }
 ```
 
@@ -222,14 +271,17 @@ Project-local settings live under a project cwd instead of the global epimetheus
 If you need other project-local settings, please open an issue describing the setting and why it needs to vary by project.
 
 # Recommended User Best Practices
+
 ## Initially
-- See the [model leaderboard](https://benchmarks.hindsight.vectorize.io/) for information on what models to use. I am currently using gemma 4 31b for retention/consolidation.
+
+- Decide what extraction method you want to use. If you want accurate memories, I would strongly recommend against using Hindsight's ingestion. If you do use default extraction, you can somewhat mitigate issues:
+  - Consider increasing `HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE` depending on your model. This is not the normal chunk size — it controls splitting single JSON entry (which is normally kept together even if larger than the normal chunk size). Increasing this will ensure larger messages have memories extracted together so timestamps, user vs. assistant role, filenames from read/write tool calls, etc. are in context. Avoid setting it too high. You can look at context benchmarks for your specific model if you are unsure, e.g. [contextarena](https://contextarena.ai).
+  - If you are getting incorrect memories extracted (e.g. other people conflated with the user), consider [setting extra context](docs/reference.md#extra-context--flush-guard) for sessions; this is especially useful for non-programming sessions
+  - Include an instruction your retain mission to not fabricate attributions or guess when creating memories.
+  - Consider whether you want to ingest assistant thinking or just the final output
 - Think about your [retain mission](https://hindsight.vectorize.io/developer/api/memory-banks#retain-configuration), [observations mission](https://hindsight.vectorize.io/developer/api/memory-banks#observations_mission), and [entity labels](https://hindsight.vectorize.io/developer/api/memory-banks#entity-labels) up front. While the hindsight defaults are good for general use cases, you may want to be more specific, and if you change these later and want them to affect old sessions, you will need to reprocess old documents.
 - Configure your [observation scopes](docs/reference.md#observationscopes) to control how observations are consolidated across sessions.
-- Consider whether you want to ingest tool calls and results. Including tool calls might be useful for remembering details about writes/edits (especially if you use pi for writing prose). Including tool results might be useful, for example, if you want to store memories about document reads (articles, stored captions, books, etc.). You can always keep both and put more details about what should be ignored in your retain mission.
-- Consider whether you want to ingest assistant thinking or just the final output
-- Consider increasing `HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE` depending on your model. This is not the normal chunk size — it controls splitting single JSON entry (which is normally kept together even if larger than the normal chunk size). Increasing this will ensure larger messages have memories extracted together so timestamps, user vs. assistant role, filenames from read/write tool calls, etc. are in context. Avoid setting it too high. You can look at context benchmarks for your specific model if you are unsure, e.g. [contextarena](https://contextarena.ai).
-- If you are getting incorrect memories extracted (e.g. other people conflated with the user), consider [setting extra context](docs/reference.md#extra-context--flush-guard) for sessions; this is especially useful for non-programming sessions
+- Compaction thresholds: set your main model's compaction percentage **lower than you think** (degradation and hallucination start early — well below the advertised window), and for the planned [historical extraction](docs/architecture/historical-extraction.md) pick an extractor model whose context lets its compaction threshold (default 30% of the window) sit at or above the main model's, so extractor compaction never happens before the session file's own compaction points
 
 Example - For the retain mission, you may want to experiment with including something like this to avoid retaining duplicate information that may end up in the LLM thinking or final output after recall/reflect:
 - "Ignore resurfaced information that has already been stored or meta-commentary about it (unless the commentary is a new realization, surprise, correction, or new connection; in that case retain only the new commentary)"
@@ -266,8 +318,8 @@ I also want to make 100% sure I have something following hindsight's best practi
 
 I may try out other memory providers in the future, and in that case, I will also be able to extract a lot the code here into a shared library for dealing with message stripping and parsing old session files.
 
-## Was this vibe coded?
-Partially. The repo (excluding the documentation) was 100% written by AI but with manual review. The actual design/architecture is by me based on the documented hindsight best practices, discussions with the hindsight author, and looking how multiple other memory systems are integrated in pi and other harnesses.
+## Is this vibe coded?
+Increasingly so. The repo (excluding the documentation) was 100% written by AI but with manual review. The actual design/architecture is by me based on the documented hindsight best practices, discussions with the hindsight author, and looking how multiple other memory systems are integrated in pi and other harnesses.
 
 I went through many rounds of manual review and bug fixes for the initial code along with manual testing, especially for the session parsing, queuing, retention, and injection parts. This included manually reviewing that my parsed session and queue files were stripped correctly (and the duplicated head removed for forks) and retained with the correct tags, context, etc. I have reingested all my session files into hindsight multiple times as I've experimented with different retain/observation missions.
 
@@ -275,7 +327,9 @@ The commands to show the status, config, popup, and recall display in the UI (wh
 
 The automated tests have not been reviewed properly. I'm sure there are also bugs that I have not caught. Any feedback is welcome here, but one major advantage of this plugin is that **you can easily verify the queue and parsed session files are as expected yourself** before retention, and then you can verify that the documents and tags are as expected after retention. You can also verify for yourself that you are still getting cached reads.
 
-Long term, I plan to focus on ensuring this extension is robust and bug-free (*more manual re-review is currently needed*). The primary reason I am making this extension myself is to make sure every aspect works correctly after finding issues with a lot of integrations for other memory systems or harnesses. Correctness matters too much for memory to not review the code (at least in the current month).
+I carefully designed the custom extraction method and made many iterations on the design over several weeks. The only part thoroughly reviewed is the design, prompts, and tool descriptions though. The code has only been AI-reviewed, and the only thing I've spent time on is countless rounds of re-extraction to test the result of different methods and prompt tweaks on cost, speed, and quality.
+
+Long term, I plan to focus on ensuring this extension is robust and bug-free. The primary reason I am making this extension myself is to make sure every aspect works correctly after finding issues with a lot of integrations for other memory systems or harnesses. Correctness matters too much for memory to not review the code (at least in the current month).
 
 ## Why did you subject me to more greek god naming?
 - There were several extensions with the same name

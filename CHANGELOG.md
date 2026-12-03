@@ -2,17 +2,36 @@
 
 ## Pending
 
-### Features
+### Added
 
-- **`recallTimeoutMs` config** — Recall request timeouts are now configurable (previously hard-coded to 10 seconds). The new `recallTimeoutMs` setting (milliseconds, default `10000`) applies to both auto-recall and the `hindsight_recall` tool, which shared the same hard-coded timeout. On timeout, recall fails as before — there is no retry or degraded fallback, so tune `recallTimeoutMs` together with `autoRecallBudget`/`maxRecallTokens` for large memory banks (e.g. `30000`). Invalid values warn and fall back to the default. Env vars: `EPIMETHEUS_RECALL_TIMEOUT_MS` (legacy fallback: `PI_HINDSIGHT_RECALL_TIMEOUT_MS`).
+- **Experimental `main-agent-live` extraction** — a custom extraction method that continues the main agent's own conversation in the background to extract memories, using the frozen foreground model and settings (no separate extractor model or chunk budget). Every settled run becomes one extraction block (all branches are kept; forks and real clones extract only their new turns), and a session that adopted the method mid-history waits for `/hindsight extract-backfill` instead of leaving a gap. Each block keeps a local review trail: a per-attempt `attempt.md` transcript (thinking, tool calls, records), `review.md`, and `usage.json` token/cache/cost accounting. A fresh session enrolls with `defaultExtractionMethod` at its first eligible extraction attempt, and explicit selections are never overwritten. A flush replaces the session document in Hindsight through a lazy completion barrier (never overlapping a previous import) and pays a full reconsolidation — flush rarely and deliberately. Not recommended yet; opt in with `/hindsight extraction-method main-agent-live` or `defaultExtractionMethod`.
+- Memory operations drive the extraction: the model answers each request with one JSON batch of ops (`upsert`/`find`/`read`/`remove`/`finalize`) as ordinary text, and the host validates and executes the batch in order through the same dispatcher and strict validators, replying with per-op outcomes and current state. Ops cover corrections, cross-turn causes, and per-record fields: `what`, `when`/`where`/`significance`, temporal bounds, entities/labels, supporting items, and causal links. A batch is the only carrier: the codemode route and native tool-call compatibility were removed, so a tool call the model emits is captured in the transcript but never executed and never counted as a memory operation. Stats lines report the requested batch operations alongside the provider requests.
+- Commands: `extract-status`, `extract-backfill`, `extract-retry [--shortened]`, `extract-redo [target]`, `extract-step [target]`, `extract-pause`/`extract-resume`, `extract-invalidate-after`, and `extraction-method`.
+- Settings: `defaultExtractionMethod`, `extractionPause`, `shortenedPrefixFraction`, `extractionDraftOnce`, `suppressAutoFlushCostWarning`.
+- `recallTimeoutMs` config (milliseconds, default `10000`): recall request timeouts for auto-recall and `hindsight_recall`, previously hard-coded. Invalid values warn and fall back to the default.
+- Observation scopes accept tag globs (e.g. `[["topic:*"]]`) so each memory consolidates under the labels it was given.
+
+### Changed
+
+- `observationScopes: null` is now valid (previously a configuration error) and applies the bank-level `default_observation_scopes`.
 
 ### Fixed
 
-- **Visible auto-recall failures** — Auto-recall failures now use TUI warning notifications instead of relying only on console warnings that are overwritten during redraw. Failures still inject no memory context and are recorded in the debug log.
+- `typebox` moved from `dependencies` to `peerDependencies` with a `"*"` range (kept as a dev dependency for local typechecking/tests), so pi's extension loader no longer warns that host-provided extension packages must be peer dependencies at startup (#62).
+- Auto-recall failures surface as TUI warnings instead of console warnings that redraws overwrite; they still inject no memory context and are recorded in the debug log.
+
+### Compatibility
+
+- Verified against Pi 1.7.0 while keeping 1.5.2 support: TUI `Component.render()` may now return `readonly string[]`, so render wrappers copy the array at the boundary (satisfying both the new readonly and the old mutable contract). Dev dependencies are pinned to 1.7.0; peerDependencies stay `>=1.5.2`.
+- Requires Pi 1.5.2+ (SDK/TUI/pi-ai pins updated): auto-recall skips custom-message runs (they carry no prompt), keybinding hints use the host's injection, and background extraction requests set `disableContinuation` so a replay can never disturb the foreground session's Anthropic message-thread state.
 
 ### Documentation
 
-- Updated the README with new Epimetheus artwork and an agent testimonial, and clarified the BEAM benchmark and assistant-role caveats.
+- Reworked user docs around the new method: the README covers live extraction and links the reference; a live architecture doc and a planned (not implemented) historical-extraction guide are included, along with flush-cost, poisoning-recovery, and best-practice guidance.
+
+### Internal
+
+- CI runs the test suite with 8 parallel workers against a private `TMPDIR` that is deleted on exit, typechecks incrementally (`tsc --noEmit --incremental`), and schedules the slowest test files first. Harness-created temp dirs are now removed in `afterAll` hooks instead of leaking. `bun run ci` drops from ~37s to ~9s with identical results.
 
 ## 0.7.0
 

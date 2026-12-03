@@ -30,6 +30,7 @@
   ],
   "files": [
     "src/**/*.ts",
+    "prompts/**/*.md",
     "docs/**/*.md",
     "README.md",
     "CHANGELOG.md",
@@ -45,26 +46,30 @@
     "format:check": "biome format . --check && ! grep -n '[[:space:]]$' src/*.ts *.md",
     "check": "biome check . && ! grep -n '[[:space:]]$' src/*.ts *.md",
     "check:fix": "biome check . --write && sed -i'' -e 's/[[:space:]]*$//' src/*.ts *.md",
-    "typecheck": "bun run --bun tsc --noEmit",
+    "typecheck": "bun run --bun tsc --noEmit --incremental",
     "commitlint": "commitlint",
-    "ci": "bun run check && bun run typecheck && bun test --isolate"
+    "test:ci": "scripts/test-ci.sh",
+    "ci": "bun run check && bun run typecheck && bun run test:ci"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.12",
     "@commitlint/cli": "^20.5.2",
     "@commitlint/config-conventional": "^20.5.0",
     "@types/bun": "latest",
-    "@earendil-works/pi-coding-agent": "0.80.10",
-    "@earendil-works/pi-tui": "0.80.10"
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
+    "typebox": "^1.1.24"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-ai": ">=1.5.2",
+    "@earendil-works/pi-coding-agent": ">=1.5.2",
+    "@earendil-works/pi-tui": ">=1.5.2",
+    "typebox": "*"
   },
   "dependencies": {
     "@vectorize-io/hindsight-client": "0.8.3",
-    "jsonc-parser": "^3.3.1",
-    "typebox": "^1.1.24"
+    "jsonc-parser": "^3.3.1"
   },
   "pi": {
     "extensions": [

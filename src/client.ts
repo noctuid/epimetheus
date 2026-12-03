@@ -4,14 +4,19 @@
 
 import {
   type Budget,
+  type Client,
+  createClient,
+  createConfig,
   type EntityInput,
   HindsightClient,
   HindsightError,
   type MemoryItemInput,
   type RecallResponse,
   type ReflectResponse,
+  sdk,
 } from "@vectorize-io/hindsight-client";
 import type { HindsightConfig, ObservationScopes, TagGroupInput, TagsMatch } from "./config";
+import { type BankExtractionInputsResult, getBankExtractionInputs } from "./extraction/client";
 
 export interface RetainOptions {
   content: string;
@@ -62,6 +67,7 @@ export interface ReflectOptions {
 export class HindsightClientWrapper {
   private client: HindsightClient;
   private config: HindsightConfig;
+  private rawClient: Client | undefined;
 
   constructor(config: HindsightConfig) {
     this.config = config;
@@ -69,6 +75,18 @@ export class HindsightClientWrapper {
       baseUrl: config.apiUrl,
       apiKey: config.apiKey,
     });
+  }
+
+  /** Raw generated client for endpoints the high-level client does not expose. */
+  private getRawClient(): Client {
+    if (!this.rawClient) {
+      this.rawClient = createClient(createConfig({ baseUrl: this.config.apiUrl }));
+    }
+    return this.rawClient;
+  }
+
+  private authHeaders(): { authorization?: string } | undefined {
+    return this.config.apiKey ? { authorization: `Bearer ${this.config.apiKey}` } : undefined;
   }
 
   /**
@@ -174,6 +192,81 @@ export class HindsightClientWrapper {
       if (abortHandler) {
         signal?.removeEventListener("abort", abortHandler);
       }
+    }
+  }
+
+  /** Read the bank's current effective extraction inputs. */
+  async getBankExtractionInputs(
+    signal?: AbortSignal,
+    timeoutMs: number = 5000
+  ): Promise<BankExtractionInputsResult> {
+    return getBankExtractionInputs(this.client, this.config.bankId, {
+      signal,
+      timeoutMs,
+      formatError: (error) => this.formatError(error),
+    });
+  }
+
+  /**
+   * Submit a transfer archive as a replacement import. Acceptance (202) is
+   * success; completion is tracked separately through the operation id.
+   */
+  async importDocuments(
+    bytes: Uint8Array,
+    signal?: AbortSignal,
+    timeoutMs: number = 30000
+  ): Promise<{ success: boolean; operationId?: string; error?: string }> {
+    try {
+      const headers = this.authHeaders();
+      const response = (await this.withTimeout(
+        sdk.importDocuments({
+          client: this.getRawClient(),
+          path: { bank_id: this.config.bankId },
+          query: { on_conflict: "replace" },
+          body: { file: new Blob([bytes], { type: "application/zip" }) },
+          ...(headers ? { headers } : {}),
+          throwOnError: true,
+          responseStyle: "data",
+        }),
+        timeoutMs,
+        signal
+      )) as { operation_id?: unknown };
+      const operationId =
+        typeof response.operation_id === "string" ? response.operation_id : undefined;
+      if (!operationId) {
+        return { success: false, error: "import response did not include an operation id" };
+      }
+      return { success: true, operationId };
+    } catch (e) {
+      return { success: false, error: this.formatError(e) };
+    }
+  }
+
+  /** Read one async operation's status without waiting or polling. */
+  async getOperationStatus(
+    operationId: string,
+    signal?: AbortSignal,
+    timeoutMs: number = 5000
+  ): Promise<{ success: boolean; status?: string; error?: string }> {
+    try {
+      const headers = this.authHeaders();
+      const response = (await this.withTimeout(
+        sdk.getOperationStatus({
+          client: this.getRawClient(),
+          path: { bank_id: this.config.bankId, operation_id: operationId },
+          ...(headers ? { headers } : {}),
+          throwOnError: true,
+          responseStyle: "data",
+        }),
+        timeoutMs,
+        signal
+      )) as { status?: unknown };
+      if (typeof response.status !== "string") {
+        return { success: false, error: "operation status response is missing status" };
+      }
+      return { success: true, status: response.status };
+    } catch (e) {
+      return { success: false, error: this.formatError(e) };
     }
   }
 

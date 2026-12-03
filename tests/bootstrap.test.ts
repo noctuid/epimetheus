@@ -1570,8 +1570,14 @@ describe("real entrypoint bootstrap", () => {
     expect(pi.handlers.has("context")).toBe(true);
     expect(pi.renderers.has("hindsight-recall")).toBe(true);
     expect(pi.entryRenderers.has("hindsight-recall")).toBe(true);
-    // Only context handler (renderers are tracked separately)
-    expect(pi.handlers.size).toBe(1);
+    // Live-extraction history stays visible while disabled, which registers its
+    // own entry renderer plus hydration handlers for session start/tree/compact.
+    expect(pi.entryRenderers.has("hindsight-extraction")).toBe(true);
+    expect(pi.handlers.has("session_start")).toBe(true);
+    expect(pi.handlers.has("session_tree")).toBe(true);
+    expect(pi.handlers.has("session_compact")).toBe(true);
+    // Context handler plus the three live-renderer hydration handlers.
+    expect(pi.handlers.size).toBe(4);
   });
 
   it("disabled extension renderer hides messages when autoRecallDisplay is false", async () => {
@@ -2203,8 +2209,8 @@ describe("real entrypoint bootstrap", () => {
     cleanupParsedArtifacts(BOOTSTRAP_SESSION);
   });
 
-  it("invalid config: diagnostic commands explain missing observationScopes", async () => {
-    activeConfig = { ...testConfig, observationScopes: null };
+  it("invalid config: diagnostic commands explain invalid observationScopes", async () => {
+    activeConfig = { ...testConfig, observationScopes: [] };
 
     const pi = createMockPi();
     const extension = await import("../src/index");
@@ -2231,9 +2237,7 @@ describe("real entrypoint bootstrap", () => {
     const configMessages = (configCtx.ui.notify as ReturnType<typeof mock>).mock.calls.map(
       (c: unknown[]) => String(c[0])
     );
-    expect(configMessages.some((m: string) => m.includes("observationScopes is required"))).toBe(
-      true
-    );
+    expect(configMessages.some((m: string) => m.includes("array must not be empty"))).toBe(true);
   });
 
   it("invalid config: toggle-display updates persisted recall rendering", async () => {

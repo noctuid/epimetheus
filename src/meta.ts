@@ -18,8 +18,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { HindsightConfig } from "./config";
+import type { ExtractionMethod, HindsightConfig } from "./config";
 import { debugWarn } from "./debug-log";
+import { isValidExtractionMethod } from "./extraction/config";
 import { ensureParsedSessionDir, getMetaPath } from "./parsed-store";
 import { touchPendingFlag } from "./queue";
 import {
@@ -52,6 +53,8 @@ export interface MetaFile {
   sessionTimestamp: string;
   messageCount: number;
   retained: boolean;
+  /** Recorded session extraction method, when the session has been enrolled. */
+  extractionMethod?: ExtractionMethod;
 }
 
 /**
@@ -107,6 +110,10 @@ function isValidMetaFile(value: unknown): value is MetaFile {
     return false;
   }
 
+  if (obj.extractionMethod !== undefined && !isValidExtractionMethod(obj.extractionMethod)) {
+    return false;
+  }
+
   return true;
 }
 
@@ -141,6 +148,12 @@ export interface HindsightMeta {
    * stored here — see `src/project-config.ts` for resolution details.
    */
   usesProjectConfig?: boolean;
+  /**
+   * Selected extraction method. Append-only and sticky: later meta entries carry
+   * the prior value forward unless explicitly changed. Undefined means the
+   * session has not been enrolled yet; the configured default applies.
+   */
+  extractionMethod?: ExtractionMethod;
 }
 
 /**
@@ -201,6 +214,12 @@ export function buildMetaUpdate(
       : getProjectConfigFlag(existing);
   if (usesProjectConfig !== undefined) {
     meta.usesProjectConfig = usesProjectConfig;
+  }
+
+  const extractionMethod =
+    updates.extractionMethod !== undefined ? updates.extractionMethod : existing?.extractionMethod;
+  if (extractionMethod !== undefined) {
+    meta.extractionMethod = extractionMethod;
   }
 
   return meta;
@@ -330,6 +349,7 @@ export function buildMetaFile(params: {
   sessionTimestamp: string;
   messageCount: number;
   retained: boolean;
+  extractionMethod?: ExtractionMethod;
 }): MetaFile {
   return {
     sessionId: params.sessionId,
@@ -341,6 +361,7 @@ export function buildMetaFile(params: {
     sessionTimestamp: params.sessionTimestamp,
     messageCount: params.messageCount,
     retained: params.retained,
+    ...(params.extractionMethod !== undefined ? { extractionMethod: params.extractionMethod } : {}),
   };
 }
 
@@ -359,3 +380,17 @@ export function shouldSessionBeRetained(
   }
   return config.retainSessionsByDefault;
 }
+
+// Recorded/effective extraction-method helpers live in the shared extraction
+// module; re-exported here so existing consumers keep their import paths.
+export type {
+  ExtractionMethodResolution,
+  RecordedExtractionMethod,
+} from "./extraction/method";
+export {
+  enrollExtractionMethod,
+  getRecordedExtractionMethod,
+  getRecordedExtractionMethodResult,
+  resolveExtractionMethod,
+} from "./extraction/method";
+export { isValidExtractionMethod };

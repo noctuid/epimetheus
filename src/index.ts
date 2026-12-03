@@ -23,6 +23,10 @@ import { prefixLog, STATUS_ID } from "./constants";
 import { getDataDir } from "./data-dir";
 import { getLegacyDataDir, migrateDataDir } from "./data-dir-migration";
 import { debugError, debugLog, debugWarn } from "./debug-log";
+import { liveDisplayRecordsLoader } from "./live-extraction/display-store";
+import { readExtractionPauseFlag } from "./live-extraction/pause";
+import { registerLiveExtractionRenderers } from "./live-extraction/render";
+import { registerLiveExtraction } from "./live-extraction/runtime";
 import { getHindsightMeta, shouldSessionBeRetained, updateSessionMetadata } from "./meta";
 import { shouldRetainMessage } from "./prepare";
 import { evaluateActiveSessionProjectState, resolveProjectName } from "./project-config";
@@ -201,6 +205,8 @@ export default function (pi: ExtensionAPI) {
   // Load and validate config
   const { config, configPath, warning, envVars } = loadConfig();
   const validation = validateConfig(config);
+  // A /hindsight extract-pause survives reloads; config/env still apply as well.
+  if (readExtractionPauseFlag()) config.extractionPause = true;
 
   // Unsupported-Pi safety (feature-detected before any config handling).
   //
@@ -244,6 +250,13 @@ export default function (pi: ExtensionAPI) {
     // Register both recall renderers. autoRecallDisplayOverride is not consulted
     // because the toggle-display command is not registered in disabled mode.
     registerRecallRenderer(pi, () => config.autoRecallDisplay);
+
+    // Live-extraction history stays visible even while disabled so saved work
+    // can be reviewed; no capture/model work is registered.
+    registerLiveExtractionRenderers(pi, {
+      loadRecords: liveDisplayRecordsLoader,
+      isPaused: () => config.extractionPause,
+    });
 
     return;
   }
@@ -552,7 +565,11 @@ export default function (pi: ExtensionAPI) {
       // pending sessions, not a readiness prerequisite.
       if (event.reason === "startup" && config.autoFlushPendingOn.includes("startup") && client) {
         phase = "flushing pending sessions";
-        await flushAllPending(config, client, ctx, { notifyNoWork: false, autoFlush: true });
+        await flushAllPending(config, client, ctx, {
+          notifyNoWork: false,
+          autoFlush: true,
+          metadataWriter: pi,
+        });
       }
     } catch (error) {
       if (config.debug) {
@@ -603,12 +620,26 @@ ${details}`)
   // components check the runtime toggle on every render pass.
   registerRecallRenderer(pi, getRecallDisplay);
 
+  // Register the main-agent-live runtime. Capture/model work is only scheduled
+  // while the extension is healthy and the session selects this method.
+  if (client) {
+    registerLiveExtraction({ pi, config, client, isReady: isOperationalReady });
+  }
+  registerLiveExtractionRenderers(pi, {
+    loadRecords: liveDisplayRecordsLoader,
+    isPaused: () => config.extractionPause,
+  });
+
   // Auto-recall on before_agent_start.
   // Always performs recall and caches the result (recallMessage + details) for the
   // context handler to re-inject. Persistence happens there, not here: on Pi with
   // entry-renderer support the context handler appends a display-only custom entry,
   // so before_agent_start never returns a custom_message to persist.
   pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
+    // Only user-started runs carry a prompt to recall from; custom-message
+    // runs have none. Matching `"custom"` (rather than requiring `"user"`)
+    // also keeps events without the discriminant on the user path.
+    if (event.messageType === "custom") return;
     if (!client || !config.autoRecallEnabled) return;
 
     // session_start is awaited before the first prompt in current Pi (interactive,
@@ -759,6 +790,7 @@ ${details}`)
     if (!sessionId || !sessionPath) return;
     await flushCurrentSession(sessionId, sessionPath, config, client, ctx, ctx.signal, {
       autoFlush: true,
+      metadataWriter: pi,
     });
   };
 
@@ -896,6 +928,7 @@ ${details}`)
     const { ctx: captureCtx, replay } = withNotifyCapture(ctx);
     await flushCurrentSession(sessionId, sessionPath, config, client, captureCtx, ctx.signal, {
       autoFlush: true,
+      metadataWriter: pi,
     });
     // Replay captured notifications after the handler unwinds so they reach a
     // settled TUI instead of being swallowed mid-compact.
@@ -937,6 +970,7 @@ ${details}`)
       if (!sessionId || !sessionPath) return;
       await flushCurrentSession(sessionId, sessionPath, config, client, ctx, ctx.signal, {
         autoFlush: true,
+        metadataWriter: pi,
       });
       return;
     }
@@ -945,6 +979,7 @@ ${details}`)
         await flushAllPending(config, client, ctx, {
           notifyNoWork: false,
           ctxWrapper: withWarningErrorConsoleEcho,
+          metadataWriter: pi,
         });
         return;
       }
@@ -956,6 +991,7 @@ ${details}`)
         await flushCurrentSession(sessionId, sessionPath, config, client, flushCtx, ctx.signal, {
           autoFlush: false,
           surfaceBlocks: true,
+          metadataWriter: pi,
         });
       }
     }
@@ -1032,7 +1068,7 @@ class RecallCollapsedComponent implements Component {
       th.fg("dim", `[${this.details.snippet}]`);
     const box = new Box(1, 1, (t) => th.bg("customMessageBg", t));
     box.addChild(new Text(text, 0, 0));
-    return box.render(width);
+    return [...box.render(width)];
   }
 }
 
@@ -1071,7 +1107,7 @@ class RecallExpandedComponent implements Component {
     box.addChild(new Text(this.details.memories, 0, 0));
     box.addChild(new Text(separator, 0, 0));
 
-    return box.render(width);
+    return [...box.render(width)];
   }
 }
 

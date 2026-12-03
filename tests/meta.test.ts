@@ -7,12 +7,18 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildMetaFile,
   buildMetaUpdate,
+  enrollExtractionMethod,
   getHindsightMeta,
+  getRecordedExtractionMethod,
+  getRecordedExtractionMethodResult,
   isExtraContextSet,
+  isValidExtractionMethod,
   readMetaFile,
   readMetaFileByPath,
   resolveExtraContext,
+  resolveExtractionMethod,
   resolveRetained,
   shouldSessionBeRetained,
 } from "../src/meta";
@@ -481,6 +487,277 @@ describe("readMetaFile", () => {
     expect(result!.sessionUserTags).toEqual([]);
     expect(result!.parentSessionId).toBeUndefined();
     expect(result!.extraContext).toBeNull();
+  });
+
+  it("accepts a valid extractionMethod", () => {
+    writeRawMetaFile(
+      JSON.stringify({ ...JSON.parse(validMeta), extractionMethod: "main-agent-live" })
+    );
+    const result = readMetaFile(TEST_SESSION);
+    expect(result).not.toBeNull();
+    expect(result!.extractionMethod).toBe("main-agent-live");
+  });
+
+  it("returns null for an unknown extractionMethod", () => {
+    writeRawMetaFile(
+      JSON.stringify({ ...JSON.parse(validMeta), extractionMethod: "not-a-method" })
+    );
+    expect(readMetaFile(TEST_SESSION)).toBeNull();
+  });
+});
+
+describe("extraction method metadata", () => {
+  const entriesWith = (data: Record<string, unknown>): MetaEntry[] => [
+    { type: "custom", customType: "hindsight-meta", data },
+  ];
+
+  it("returns a valid recorded extractionMethod from hindsight-meta", () => {
+    expect(
+      getRecordedExtractionMethodResult(entriesWith({ extractionMethod: "main-agent-live" }))
+    ).toEqual({ status: "valid", method: "main-agent-live" });
+  });
+
+  it("returns unset when no method is recorded", () => {
+    expect(getRecordedExtractionMethodResult(entriesWith({ retained: true }))).toEqual({
+      status: "unset",
+    });
+    expect(getRecordedExtractionMethodResult([])).toEqual({ status: "unset" });
+  });
+
+  it("rejects a malformed recorded method instead of treating it as absent", () => {
+    expect(getRecordedExtractionMethodResult(entriesWith({ extractionMethod: "bogus" }))).toEqual({
+      status: "invalid",
+      value: "bogus",
+    });
+    expect(getRecordedExtractionMethodResult(entriesWith({ extractionMethod: 42 }))).toEqual({
+      status: "invalid",
+      value: 42,
+    });
+  });
+
+  it("getRecordedExtractionMethod returns only a valid method", () => {
+    expect(getRecordedExtractionMethod(entriesWith({ extractionMethod: "retain" }))).toBe("retain");
+    expect(getRecordedExtractionMethod(entriesWith({ extractionMethod: "bogus" }))).toBeUndefined();
+    expect(getRecordedExtractionMethod(entriesWith({ retained: true }))).toBeUndefined();
+  });
+
+  it("keeps a sticky method behind a later tags-only entry", () => {
+    const entries: MetaEntry[] = [
+      {
+        type: "custom",
+        customType: "hindsight-meta",
+        data: { retained: true, extractionMethod: "main-agent-live" },
+      },
+      { type: "custom", customType: "hindsight-meta", data: { tags: ["later"] } },
+    ];
+    expect(getRecordedExtractionMethodResult(entries)).toEqual({
+      status: "valid",
+      method: "main-agent-live",
+    });
+    expect(getRecordedExtractionMethod(entries)).toBe("main-agent-live");
+    expect(resolveExtractionMethod(entries, { defaultExtractionMethod: "retain" })).toEqual({
+      status: "resolved",
+      method: "main-agent-live",
+      source: "recorded",
+    });
+  });
+
+  it("lets a later explicit selection override an earlier sticky method", () => {
+    const entries: MetaEntry[] = [
+      {
+        type: "custom",
+        customType: "hindsight-meta",
+        data: { extractionMethod: "main-agent-live" },
+      },
+      { type: "custom", customType: "hindsight-meta", data: { tags: ["later"] } },
+      { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "retain" } },
+    ];
+    expect(getRecordedExtractionMethodResult(entries)).toEqual({
+      status: "valid",
+      method: "retain",
+    });
+  });
+
+  it("rejects a malformed explicit method instead of skipping to an earlier valid one", () => {
+    const entries: MetaEntry[] = [
+      { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "retain" } },
+      { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "bogus" } },
+    ];
+    expect(getRecordedExtractionMethodResult(entries)).toEqual({
+      status: "invalid",
+      value: "bogus",
+    });
+    expect(resolveExtractionMethod(entries, { defaultExtractionMethod: "retain" })).toEqual({
+      status: "invalid",
+      value: "bogus",
+    });
+  });
+
+  it("treats a tags-only entry with no prior selection as unset", () => {
+    const entries: MetaEntry[] = [
+      { type: "custom", customType: "hindsight-meta", data: { tags: ["only"] } },
+    ];
+    expect(getRecordedExtractionMethodResult(entries)).toEqual({ status: "unset" });
+  });
+
+  it("enrollExtractionMethod does not persist a default when a sticky method is behind later tags-only entries", () => {
+    const appended: { customType: string; data?: unknown }[] = [];
+    const entries: MetaEntry[] = [
+      {
+        type: "custom",
+        customType: "hindsight-meta",
+        data: { retained: true, extractionMethod: "main-agent-live" },
+      },
+      { type: "custom", customType: "hindsight-meta", data: { tags: ["later"] } },
+    ];
+    const resolution = enrollExtractionMethod(
+      { appendEntry: (customType, data) => appended.push({ customType, data }) },
+      entries,
+      { defaultExtractionMethod: "retain" }
+    );
+    expect(resolution).toEqual({
+      status: "resolved",
+      method: "main-agent-live",
+      source: "recorded",
+    });
+    expect(appended).toHaveLength(0);
+  });
+
+  it("enrollExtractionMethod refuses a malformed explicit method even with an earlier valid one", () => {
+    const appended: { customType: string; data?: unknown }[] = [];
+    const entries: MetaEntry[] = [
+      { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "retain" } },
+      { type: "custom", customType: "hindsight-meta", data: { extractionMethod: "bogus" } },
+    ];
+    const resolution = enrollExtractionMethod(
+      { appendEntry: (customType, data) => appended.push({ customType, data }) },
+      entries,
+      { defaultExtractionMethod: "retain" }
+    );
+    expect(resolution).toEqual({ status: "invalid", value: "bogus" });
+    expect(appended).toHaveLength(0);
+  });
+
+  it("isValidExtractionMethod accepts only known identifiers", () => {
+    expect(isValidExtractionMethod("retain")).toBe(true);
+    expect(isValidExtractionMethod("main-agent-live")).toBe(true);
+    expect(isValidExtractionMethod("main-agent-live")).toBe(true);
+    expect(isValidExtractionMethod("bogus")).toBe(false);
+    expect(isValidExtractionMethod(undefined)).toBe(false);
+  });
+
+  it("resolveExtractionMethod prefers the recorded selection over the default", () => {
+    expect(
+      resolveExtractionMethod(entriesWith({ extractionMethod: "main-agent-live" }), {
+        defaultExtractionMethod: "retain",
+      })
+    ).toEqual({ status: "resolved", method: "main-agent-live", source: "recorded" });
+  });
+
+  it("resolveExtractionMethod uses the configured default for an unselected session", () => {
+    expect(resolveExtractionMethod([], { defaultExtractionMethod: "main-agent-live" })).toEqual({
+      status: "resolved",
+      method: "main-agent-live",
+      source: "default",
+    });
+  });
+
+  it("resolveExtractionMethod falls back to retain for a partial config", () => {
+    expect(resolveExtractionMethod([], {})).toEqual({
+      status: "resolved",
+      method: "retain",
+      source: "default",
+    });
+  });
+
+  it("resolveExtractionMethod rejects a malformed recorded method without falling back", () => {
+    expect(
+      resolveExtractionMethod(entriesWith({ extractionMethod: "bogus" }), {
+        defaultExtractionMethod: "retain",
+      })
+    ).toEqual({ status: "invalid", value: "bogus" });
+  });
+
+  it("buildMetaUpdate carries the existing method forward", () => {
+    expect(
+      buildMetaUpdate({ retained: true, extractionMethod: "main-agent-live" }, { tags: ["t"] })
+    ).toEqual({ retained: true, extractionMethod: "main-agent-live", tags: ["t"] });
+  });
+
+  it("buildMetaUpdate overrides the method when explicitly set", () => {
+    expect(
+      buildMetaUpdate({ extractionMethod: "main-agent-live" }, { extractionMethod: "retain" })
+    ).toEqual({ extractionMethod: "retain" });
+  });
+
+  it("enrollExtractionMethod persists the default on first extraction", () => {
+    const appended: { customType: string; data?: unknown }[] = [];
+    const resolution = enrollExtractionMethod(
+      { appendEntry: (customType, data) => appended.push({ customType, data }) },
+      entriesWith({ retained: true }),
+      { defaultExtractionMethod: "main-agent-live" }
+    );
+    expect(resolution).toEqual({
+      status: "resolved",
+      method: "main-agent-live",
+      source: "default",
+    });
+    expect(appended).toEqual([
+      {
+        customType: "hindsight-meta",
+        data: { retained: true, extractionMethod: "main-agent-live" },
+      },
+    ]);
+  });
+
+  it("enrollExtractionMethod does not overwrite a recorded selection", () => {
+    const appended: { customType: string; data?: unknown }[] = [];
+    const resolution = enrollExtractionMethod(
+      { appendEntry: (customType, data) => appended.push({ customType, data }) },
+      entriesWith({ extractionMethod: "retain" }),
+      { defaultExtractionMethod: "main-agent-live" }
+    );
+    expect(resolution).toEqual({ status: "resolved", method: "retain", source: "recorded" });
+    expect(appended).toHaveLength(0);
+  });
+
+  it("enrollExtractionMethod defaults to retain for a partial config", () => {
+    const appended: { customType: string; data?: unknown }[] = [];
+    const resolution = enrollExtractionMethod(
+      { appendEntry: (customType, data) => appended.push({ customType, data }) },
+      [],
+      {}
+    );
+    expect(resolution).toEqual({ status: "resolved", method: "retain", source: "default" });
+    expect(appended[0]?.data).toEqual({ extractionMethod: "retain" });
+  });
+
+  it("enrollExtractionMethod refuses to enroll a malformed recorded method", () => {
+    const appended: { customType: string; data?: unknown }[] = [];
+    const resolution = enrollExtractionMethod(
+      { appendEntry: (customType, data) => appended.push({ customType, data }) },
+      entriesWith({ extractionMethod: "bogus" }),
+      { defaultExtractionMethod: "retain" }
+    );
+    expect(resolution).toEqual({ status: "invalid", value: "bogus" });
+    expect(appended).toHaveLength(0);
+  });
+
+  it("buildMetaFile includes the extraction method only when provided", () => {
+    const base = {
+      sessionId: "s",
+      sessionName: "n",
+      extraContext: null,
+      sessionUserTags: [],
+      sessionCwd: "/c",
+      sessionTimestamp: "2026-01-01T00:00:00Z",
+      messageCount: 1,
+      retained: true,
+    };
+    expect(buildMetaFile(base)).not.toHaveProperty("extractionMethod");
+    expect(buildMetaFile({ ...base, extractionMethod: "main-agent-live" }).extractionMethod).toBe(
+      "main-agent-live"
+    );
   });
 });
 

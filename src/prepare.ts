@@ -62,7 +62,11 @@ export function filterContent(
     return content;
   }
 
-  const allowedTypes = retainContent[role as keyof RetainContent];
+  // Own keys only: names like `toString` or `__proto__` must not resolve to
+  // inherited properties and be mistaken for modeled roles.
+  const allowedTypes = Object.hasOwn(retainContent, role)
+    ? retainContent[role as keyof RetainContent]
+    : undefined;
   if (!allowedTypes) {
     // Unknown role - return empty array (should not be retained)
     return [];

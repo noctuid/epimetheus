@@ -4,7 +4,7 @@
  * Registers the `/hindsight` command with subcommands organized by concern:
  * - **status/config** — read-only inspection ({@link ./status.ts})
  * - **session** — parsing, flushing, upserting ({@link ./session.ts})
- * - **meta** — retention toggling, tags ({@link ./meta.ts})
+ * - **meta** — retention toggling, tags, extraction method ({@link ./meta.ts})
  * - **recall** — display toggling, popup overlay ({@link ./recall.ts})
  */
 
@@ -15,9 +15,24 @@ import type {
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import type { HindsightClientWrapper } from "../client";
-import type { HindsightConfig, ToolName } from "../config";
+import type { ExtractionMethod, HindsightConfig, ToolName } from "../config";
 import { prefixLog } from "../constants";
+import {
+  createExtractionMethodSubcommand,
+  createExtractSessionSubcommand,
+} from "../extraction/commands";
+import { getDefaultExtractionMethod } from "../extraction/config";
 import type { RecallMessageDetails } from "../index";
+import {
+  createLiveExtractBackfillSubcommand,
+  createLiveExtractInvalidateAfterSubcommand,
+  createLiveExtractPauseSubcommand,
+  createLiveExtractRedoSubcommand,
+  createLiveExtractResumeSubcommand,
+  createLiveExtractRetrySubcommand,
+  createLiveExtractStepSubcommand,
+} from "../live-extraction/commands";
+import { getHindsightMeta } from "../meta";
 import {
   DEGRADED_REASON_PENDING,
   DegradedReasonKind,
@@ -25,6 +40,7 @@ import {
   getRegisteredHindsightTools,
 } from "../runtime-state";
 import { createDetachProjectNameSubcommand } from "./detach-project-name";
+import { createExtractStatusSubcommand } from "./extraction-status";
 import {
   createExtraContextSubcommand,
   createRemoveTagSubcommand,
@@ -351,6 +367,11 @@ export function registerCommands(
     "flush-pending",
     "parse-session",
     "parse-and-upsert-session",
+    "extract-session",
+    "extract-retry",
+    "extract-redo",
+    "extract-step",
+    "extract-backfill",
     "toggle-retain",
     "tag",
     "remove-tag",
@@ -363,10 +384,19 @@ export function registerCommands(
   const AUTO_RECALL_CACHE_SUBCOMMANDS = new Set(["popup"]);
 
   const subcommands: Record<string, Subcommand> = {
-    flush: createFlushSubcommand(client, config),
-    "flush-pending": createFlushPendingSubcommand(client, config),
+    flush: createFlushSubcommand(client, config, pi),
+    "flush-pending": createFlushPendingSubcommand(client, config, pi),
     "parse-session": createParseSessionSubcommand(config),
-    "parse-and-upsert-session": createParseAndUpsertSessionSubcommand(client, config),
+    "parse-and-upsert-session": createParseAndUpsertSessionSubcommand(client, config, pi),
+    "extract-session": createExtractSessionSubcommand(client, config, pi),
+    "extract-status": createExtractStatusSubcommand(config),
+    "extract-retry": createLiveExtractRetrySubcommand(config),
+    "extract-backfill": createLiveExtractBackfillSubcommand(config),
+    "extract-redo": createLiveExtractRedoSubcommand(config),
+    "extract-step": createLiveExtractStepSubcommand(config),
+    "extract-pause": createLiveExtractPauseSubcommand(config),
+    "extract-resume": createLiveExtractResumeSubcommand(config),
+    "extract-invalidate-after": createLiveExtractInvalidateAfterSubcommand(pi, config),
     ...(config.debug
       ? {
           "active-tools": {
@@ -388,6 +418,7 @@ export function registerCommands(
     tag: createTagSubcommand(pi, config),
     "remove-tag": createRemoveTagSubcommand(pi, config),
     "set-extra-context": createExtraContextSubcommand(pi, config),
+    "extraction-method": createExtractionMethodSubcommand(pi, config),
     "detach-project-name": createDetachProjectNameSubcommand(pi, config),
     "toggle-display": createToggleDisplaySubcommand(
       config,
@@ -404,6 +435,44 @@ export function registerCommands(
   const subcommandList = subcommandNames
     .map((name) => `  ${name} - ${subcommands[name]?.description ?? ""}`)
     .join("\n");
+
+  /**
+   * Method-scoped visibility: live-extraction commands apply only to
+   * `main-agent-live` sessions, `extract-session` only to the historical
+   * (`retain`) method, and `extract-status` is always available so any session
+   * can see why nothing is running.
+   */
+  const LIVE_ONLY_SUBCOMMANDS = new Set([
+    "extract-retry",
+    "extract-backfill",
+    "extract-redo",
+    "extract-step",
+    "extract-pause",
+    "extract-resume",
+    "extract-invalidate-after",
+  ]);
+  const HISTORICAL_ONLY_SUBCOMMANDS = new Set(["extract-session"]);
+
+  // Completions receive no session context: remember the method from the last
+  // `/hindsight` invocation and fall back to the configured default.
+  let lastMethod: ExtractionMethod | null = null;
+  const methodFor = (ctx: ExtensionContext): ExtractionMethod => {
+    const meta = getHindsightMeta(
+      ctx.sessionManager.getEntries() as Array<{
+        type: string;
+        customType?: string;
+        data?: unknown;
+      }>
+    );
+    return meta?.extractionMethod ?? getDefaultExtractionMethod(config);
+  };
+
+  const appliesToSession = (name: string, method: ExtractionMethod | null): boolean => {
+    const resolved = method ?? getDefaultExtractionMethod(config);
+    if (LIVE_ONLY_SUBCOMMANDS.has(name)) return resolved === "main-agent-live";
+    if (HISTORICAL_ONLY_SUBCOMMANDS.has(name)) return resolved === "retain";
+    return true;
+  };
 
   /**
    * Return the index of the first whitespace character (space, tab, newline,
@@ -437,7 +506,7 @@ export function registerCommands(
 
       // Complete subcommand name
       const matching = subcommandNames
-        .filter((name) => name.startsWith(subcommandName))
+        .filter((name) => name.startsWith(subcommandName) && appliesToSession(name, lastMethod))
         .map((name) => ({
           label: name,
           value: name,
@@ -464,7 +533,9 @@ export function registerCommands(
       const subcommand = subcommands[subcommandName];
       if (!subcommand) {
         ctx.ui.notify(
-          `Unknown subcommand: ${subcommandName}. Available: ${subcommandNames.join(", ")}`,
+          `Unknown subcommand: ${subcommandName}. Available: ${subcommandNames
+            .filter((name) => appliesToSession(name, lastMethod))
+            .join(", ")}`,
           "error"
         );
         return;
@@ -526,6 +597,22 @@ export function registerCommands(
           );
           return;
         }
+      }
+
+      const methodScoped =
+        LIVE_ONLY_SUBCOMMANDS.has(subcommandName) ||
+        HISTORICAL_ONLY_SUBCOMMANDS.has(subcommandName);
+      if (methodScoped) {
+        lastMethod = methodFor(ctx);
+      }
+      if (!appliesToSession(subcommandName, lastMethod)) {
+        ctx.ui.notify(
+          HISTORICAL_ONLY_SUBCOMMANDS.has(subcommandName)
+            ? `\`/hindsight ${subcommandName}\` extracts with the historical (retain) method; this session does not select retain (method: ${lastMethod}). Use \`/hindsight extraction-method\` to switch.`
+            : `\`/hindsight ${subcommandName}\` requires live extraction; this session does not select main-agent-live (method: ${lastMethod}). See \`/hindsight extract-status\`.`,
+          "warning"
+        );
+        return;
       }
 
       await subcommand.handler(subArgs, ctx);

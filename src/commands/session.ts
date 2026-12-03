@@ -7,6 +7,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { HindsightClientWrapper } from "../client";
 import type { HindsightConfig } from "../config";
 import { parseSessionFile } from "../document";
+import { parseFreshOption } from "../extraction/commands";
+import type { ExtractionMetadataWriter } from "../extraction/enrollment";
 import { buildMetaFile, writeMetaFile } from "../meta";
 import {
   ensureParsedSessionDir,
@@ -16,6 +18,7 @@ import {
   writeMessagesJsonl,
 } from "../parsed-store";
 import {
+  getOldestPendingCreatedAt,
   getPendingSessionIds,
   hasPendingFlag,
   recoverAllStaleInflightClaims,
@@ -144,7 +147,7 @@ async function flushPendingSession(
   config: HindsightConfig,
   client: HindsightClientWrapper,
   ctx: ExtensionContext,
-  options?: { autoFlush?: boolean }
+  options?: { autoFlush?: boolean; metadataWriter?: ExtractionMetadataWriter }
 ): Promise<void> {
   const sessionInfo = sessionMap.get(sessionId);
   // Derive the per-session prefix. Only pending-marker sessions need the full
@@ -178,7 +181,7 @@ async function flushPendingSession(
         client,
         prefixedCtx,
         ctx.signal,
-        { requirePending: true, autoFlush, notifySuccess }
+        { requirePending: true, autoFlush, notifySuccess, metadataWriter: options?.metadataWriter }
       );
     }
   }
@@ -203,11 +206,14 @@ async function flushPendingSession(
  */
 export function createFlushSubcommand(
   client: HindsightClientWrapper | null,
-  config: HindsightConfig
+  config: HindsightConfig,
+  metadataWriter?: ExtractionMetadataWriter
 ): Subcommand {
   return {
-    description: "Drain pending messages and tool entries for the current session to Hindsight",
-    handler: async (_args: string, ctx: ExtensionContext) => {
+    description: "Drain pending session/tool work; --fresh re-extracts even without markers",
+    handler: async (args: string, ctx: ExtensionContext) => {
+      const fresh = parseFreshOption(args, ctx, "flush");
+      if (fresh === null) return;
       if (!client) {
         ctx.ui.notify("Hindsight not configured", "error");
         return;
@@ -222,6 +228,8 @@ export function createFlushSubcommand(
 
       await flushCurrentSession(sessionId, sessionPath, config, client, ctx, ctx.signal, {
         notifyNoWork: true,
+        fresh,
+        metadataWriter,
       });
     },
   };
@@ -247,16 +255,41 @@ export function createFlushSubcommand(
  *   Errors still surface. Manual (`/hindsight flush-pending`) and `quit` use the
  *   default (`autoFlush: false`) and surface warnings/success.
  */
+interface PendingFlushOptions {
+  metadataWriter?: ExtractionMetadataWriter;
+  confirm?: boolean;
+  notifyNoWork?: boolean;
+  ctxWrapper?: (ctx: ExtensionContext) => ExtensionContext;
+  autoFlush?: boolean;
+}
+
+// Each extension instance owns one client; no cross-process/global session limit.
+const activePendingFlushes = new WeakSet<HindsightClientWrapper>();
+
 export async function flushAllPending(
   config: HindsightConfig,
   client: HindsightClientWrapper,
   ctx: ExtensionContext,
-  options?: {
-    confirm?: boolean;
-    notifyNoWork?: boolean;
-    ctxWrapper?: (ctx: ExtensionContext) => ExtensionContext;
-    autoFlush?: boolean;
+  options?: PendingFlushOptions
+): Promise<void> {
+  if (activePendingFlushes.has(client)) {
+    const flushCtx = options?.ctxWrapper ? options.ctxWrapper(ctx) : ctx;
+    flushCtx.ui.notify("Already flushing pending sessions", "info");
+    return;
   }
+  activePendingFlushes.add(client);
+  try {
+    await flushPendingPass(config, client, ctx, options);
+  } finally {
+    activePendingFlushes.delete(client);
+  }
+}
+
+async function flushPendingPass(
+  config: HindsightConfig,
+  client: HindsightClientWrapper,
+  ctx: ExtensionContext,
+  options?: PendingFlushOptions
 ): Promise<void> {
   const flushCtx = options?.ctxWrapper ? options.ctxWrapper(ctx) : ctx;
   const confirm = options?.confirm ?? false;
@@ -273,7 +306,10 @@ export async function flushAllPending(
 
   // getPendingSessionIds is lock-free / best-effort: a session may disappear or be
   // flushed concurrently. Per-session flush steps safely handle empty/no-work cases.
-  const allSessionIds = getPendingSessionIds();
+  const allSessionIds = getPendingSessionIds()
+    .map((id) => ({ id, createdAt: getOldestPendingCreatedAt(id) ?? Infinity }))
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .map(({ id }) => id);
   if (allSessionIds.length === 0) {
     // Manual: show when notifyNoWork. Auto-flush (startup): show only in debug.
     if ((!autoFlush && notifyNoWork) || (autoFlush && debug)) {
@@ -327,7 +363,10 @@ export async function flushAllPending(
   }
 
   for (const sessionId of allSessionIds) {
-    await flushPendingSession(sessionId, sessionMap, config, client, flushCtx, { autoFlush });
+    await flushPendingSession(sessionId, sessionMap, config, client, flushCtx, {
+      autoFlush,
+      metadataWriter: options?.metadataWriter,
+    });
   }
 }
 
@@ -341,7 +380,8 @@ export async function flushAllPending(
  */
 export function createFlushPendingSubcommand(
   client: HindsightClientWrapper | null,
-  config: HindsightConfig
+  config: HindsightConfig,
+  metadataWriter?: ExtractionMetadataWriter
 ): Subcommand {
   return {
     description: "Drain pending messages and tool entries for all sessions to Hindsight",
@@ -351,7 +391,11 @@ export function createFlushPendingSubcommand(
         return;
       }
 
-      await flushAllPending(config, client, ctx, { confirm: true, notifyNoWork: true });
+      await flushAllPending(config, client, ctx, {
+        confirm: true,
+        notifyNoWork: true,
+        metadataWriter,
+      });
     },
   };
 }
@@ -404,12 +448,15 @@ export function createParseSessionSubcommand(config: HindsightConfig): Subcomman
  */
 export function createParseAndUpsertSessionSubcommand(
   client: HindsightClientWrapper | null,
-  config: HindsightConfig
+  config: HindsightConfig,
+  metadataWriter?: ExtractionMetadataWriter
 ): Subcommand {
   return {
     description:
-      "Parse and upsert the full current session to Hindsight (forced, bypasses pending markers)",
-    handler: async (_args: string, ctx: ExtensionContext) => {
+      "Ingest the full current session without markers; --fresh resets custom extraction",
+    handler: async (args: string, ctx: ExtensionContext) => {
+      const fresh = parseFreshOption(args, ctx, "parse-and-upsert-session");
+      if (fresh === null) return;
       if (!client) {
         ctx.ui.notify("Hindsight not configured", "error");
         return;
@@ -424,6 +471,8 @@ export function createParseAndUpsertSessionSubcommand(
 
       await parseAndUpsertSession(sessionPath, sessionId, config, client, ctx, ctx.signal, {
         requirePending: false,
+        fresh,
+        metadataWriter,
       });
     },
   };
