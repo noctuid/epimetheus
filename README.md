@@ -8,7 +8,7 @@ A pi extension for [Hindsight](https://hindsight.vectorize.io/) AI memory.
 
 Status: I would call this beta level software, though I am using it daily and am focusing on stability and am trying to avoid breaking changes unless necessary (though still reserve the right to make them and recommend locking your version to a tag). Please report any issues.
 
-The main unique thing about this extension is that the number one priority is accuracy, which has led to me, for example, replacing Hindsight's extraction method with [my own](#experimental-live-extraction). If you have a basic memory use case, I do not recommend this extension. The goal is very advanced/weird usage. I am also moving in the direction as giving the main agent as much control as possible since that means the memory system automatically improves as models improve.
+The main unique thing about this extension is that the number one priority is accuracy/quality, which has led to me, for example, replacing Hindsight's extraction method with [my own](#experimental-live-extraction). If you have a basic memory use case, I do not recommend this extension: use Hindsight's official pi extension. The goal is very advanced usage. I am also moving in the direction of giving the main agent as much control as possible since that means the memory system automatically improves as models improve. This will mean more custom behavior and potentially less reliance on Hindsight.
 
 If you want to skip ahead and just try it without background information, see [Quickstart](#quickstart).
 
@@ -19,7 +19,7 @@ If you want to skip ahead and just try it without background information, see [Q
 - More advanced/experimental functionality - background reflection, automatic injection of mental models (right now can do manually with prompts), parallel memory support agents, and other strange ideas I want to test that may or may not be useful
 
 # Table of Contents
-- [Why Hindsight?](#why-hindsight)
+- [Why Hindsight? (and why not)](#why-hindsight-and-why-not)
 - [Extension Key Features](#extension-key-features)
   - [Retain Memories](#retain-memories)
   - [Auto-Recall Memories](#auto-recall-memories)
@@ -43,13 +43,13 @@ Detailed documentation lives in [docs/](docs/):
 - [Historical Extraction guide](docs/architecture/historical-extraction.md) for the planned non-live method.
 - [Comparison](docs/comparison.md) for how this plugin compares to others and the design decisions behind it.
 
-# Why Hindsight?
+# Why Hindsight? (and why not)
 Memory systems are still nowhere near perfect. If something better comes along I will switch, but in the never-ending sea of new memory systems, I think hindsight continues to stand out for the following reasons:
 
 - Versatile, can support a wide variety of use cases (both simple and very complex)
 - Primarily automatic and can be useful with only a few tools or even 0 tools (53 mcp tools is not something a memory system should brag about)
 - Scalability
-  - [Hindsight was #1 on BEAM](https://hindsight.vectorize.io/blog/2026/04/02/beam-sota) (kind of–I have seen multiple closed source memory systems with higher benchmarks, but I'm not aware of anything directly comparable to Hindsight that's better); even newer memory systems often (and sometimes intentionally) do not report their BEAM results or their 10M token BEAM results
+  - [Hindsight was #1 on BEAM](https://hindsight.vectorize.io/blog/2026/04/02/beam-sota) (kind of–I have seen multiple memory systems with higher benchmarks, but I'm not aware of anything open-source and directly comparable to Hindsight that's better); even newer memory systems often (and sometimes intentionally) do not report their BEAM results or their 10M token BEAM results
   - See also [How Hindsight Scales](https://hindsight.vectorize.io/blog/2026/05/08/how-hindsight-scales)
   - Caveat: memory benchmarking today does not really reflect how well memory systems work in reality
 - Recall is very fast, 0 monetary cost, and surfaces relevant/useful information
@@ -59,9 +59,12 @@ Memory systems are still nowhere near perfect. If something better comes along I
   - Mental models (cached reflections) can then be built and incrementally updated on top of these as synthesized information about topics or answers to questions
   - Mental models can then be seeded at session start or strategically
   - For recall, Hindsight can also return the original chunk the memory was extracted from if needed. The full original document and chunks remain available.
-- The author is fairly responsive and clearly cares about improving hindsight
 
 There are still tradeoffs, which I'm also trying to address as much as can be on the client side in this extension.
+
+Why *not* Hindsight?
+- Chunked extraction has fundamental flaws, and memory extraction quality is poor. See [this issue](https://github.com/hindsightai/hindsight/issues/2551#issuecomment-7308610885) and the many others linked in it or related to it. When a model only gets a small chunk of a conversation, it inevitably does not have the full necessary context to understand everything the main agent did. Despite every improvement Hindsight made here and me doing everything I could on the client side to provide extra context, this resulted in a massive amount of incorrect or misattributed memories. At the very least, some memories will be left unrecorded due to ambiguity or will be missing information that could have easily been recorded by the main agent. Consider a paper split into many chunks: the author list or introductory information needed to understand the rest is not available to later chunks. You can look at the linked github issue if you want more examples, but many sessions will have issues (and especially anything involving prose like papers, books, articles, transcripts, etc.). A basic change like allowing access to immediately surrounding chunks does basically nothing to address this problem; any real workaround requires a *dramatically* more complex implementation. Luckily, Hindsight allows memory import, which means we can implement custom [extraction methods](#experimental-live-extraction) ourselves.
+- Similarly, consolidation is also separated from the context of the main session. Running consolidation on extracted atomic facts is inevitably lossy. It does still give impressive results, unlike Hindsight's extraction, but the main agent is in a much better position to reflect on a session and derive insights/observations.
 
 # Extension Key Features
 Ambient and manual retain/recall are enabled by default, and automatic behavior and individual tools can be disabled independently.
